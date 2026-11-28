@@ -12,6 +12,8 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
   full size over tiny text.
 - Link underlines and strikethrough rules scale with the text instead of staying
   a full-size 1 px bar when zoomed out.
+- Document block spacing and widget minimum heights scale with the zoom, so
+  paragraph and element gaps no longer overwhelm zoomed-out text.
 
 ## 0.7.1 — 2026-11-28
 

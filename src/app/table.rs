@@ -128,13 +128,8 @@ impl TableUi {
         // padding into real space below the grid.
         let copied = ui
             .vertical(|ui| {
-                // Grid rows never shrink below `interact_size.y` and its item
-                // spacing stays fixed; both must follow the document zoom or a
-                // zoomed-out table keeps full-size gaps and looks broken.
-                let interact_y = ui.spacing().interact_size.y;
-                let item_y = ui.spacing().item_spacing.y;
-                ui.spacing_mut().interact_size.y = interact_y * self.zoom;
-                ui.spacing_mut().item_spacing.y = item_y * self.zoom;
+                // The document already scaled item spacing and interact size by
+                // the zoom; Grid rows inherit the scaled minimum.
                 // The row colour paints the full table width behind the cells, so
                 // the header reads as one bar instead of per-cell chips; data rows
                 // alternate from the first one. The row under the pointer uses the
@@ -285,8 +280,9 @@ impl TableUi {
                     clicked = true;
                 }
                 // Same bottom gap as a paragraph, so table-to-paragraph and
-                // paragraph-to-table read as one rhythm.
-                ui.add_space(crate::justify::block_gap(ui));
+                // paragraph-to-table read as one rhythm. Keep a floor at low
+                // zoom: without it two adjacent tables touch and read as one.
+                ui.add_space(crate::justify::block_gap(ui).max(8.0));
                 clicked
             })
             .inner;

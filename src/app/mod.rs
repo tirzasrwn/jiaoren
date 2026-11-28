@@ -2030,6 +2030,11 @@ impl eframe::App for App {
                     ui.add_space(pad_x + indent);
                     ui.vertical(|ui| {
                         ui.set_width(col);
+                        // Library-generated block spacing and widget minimums
+                        // follow the document zoom; otherwise they stay full
+                        // size and the gaps overwhelm zoomed-out text.
+                        ui.spacing_mut().item_spacing.y *= z;
+                        ui.spacing_mut().interact_size.y *= z;
                         let html_fn = &self.html_fn;
                         let cache = &mut self.cache;
                         let md = &self.prepared.markdown;
