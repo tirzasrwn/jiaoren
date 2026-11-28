@@ -731,11 +731,19 @@ impl ImageUi {
 
     fn draw_error(&self, ui: &mut egui::Ui, spec: &ImageSpec, msg: &str) {
         // The path appears once, in the label; the decode error carries only
-        // the reason.
-        ui.colored_label(
-            egui::Color32::RED,
-            format!("image error: {}: {msg}", spec.src),
-        );
+        // the reason. The author's alt text stands in for the missing picture.
+        ui.colored_label(egui::Color32::RED, error_label(spec, msg));
+    }
+}
+
+/// Error line for a missing or undecodable image: the path, the reason and the
+/// alt text, so a broken picture is still identified by its label.
+fn error_label(spec: &ImageSpec, msg: &str) -> String {
+    let alt = spec.alt.trim();
+    if alt.is_empty() {
+        format!("image error: {}: {msg}", spec.src)
+    } else {
+        format!("image error: {}: {msg} ({alt})", spec.src)
     }
 }
 
@@ -1023,6 +1031,20 @@ mod tests {
             let display = image_display_size((1000.0, 3000.0), 900.0, 1.0, 600.0);
             assert_eq!(display, (150.0, 450.0));
             assert_eq!(texture_target([1000, 3000], display, 1.0), [150, 450]);
+        }
+
+        #[test]
+        fn broken_image_shows_alt_text() {
+            let spec = ImageSpec {
+                src: "/docs/does-not-exist.png".to_string(),
+                alt: "Alt text for missing image".to_string(),
+                title: "Missing image".to_string(),
+            };
+            let label = error_label(&spec, "stat: No such file");
+            assert!(
+                label.contains("Alt text for missing image"),
+                "the alt text must identify a broken image: {label}"
+            );
         }
 
         #[test]

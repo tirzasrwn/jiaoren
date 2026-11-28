@@ -285,11 +285,17 @@ fn hash_image(canon: &str) -> String {
 }
 
 /// Stable 16-hex-character id for a heading's level, text and occurrence.
-/// GitHub-style anchor slug: lowercase, spaces to `-`, keep letters, digits,
-/// `-` and `_`; everything else is dropped.
+/// GitHub-style anchor slug from the heading's visible text: lowercase, spaces
+/// to `-`, keep letters, digits, `-` and `_`; everything else is dropped. Inline
+/// markup contributes its text (a link its label, never its destination).
 pub fn slug(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
+    let visible: String = crate::justify::parse_inline(text)
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let visible = crate::justify::strip_html(&visible);
+    let mut out = String::with_capacity(visible.len());
+    for c in visible.chars().flat_map(char::to_lowercase) {
         match c {
             ' ' => out.push('-'),
             c if c.is_alphanumeric() || c == '-' || c == '_' => out.push(c),
@@ -442,6 +448,39 @@ fn indent_columns(s: &str) -> usize {
     col
 }
 
+/// Strip `<!-- … -->` comments from prose. Code spans win, so a comment inside
+/// inline code stays literal; an unclosed comment is left alone rather than
+/// swallowing the rest of the paragraph.
+fn strip_html_comments(s: &str) -> String {
+    if !s.contains("<!--") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with('`') {
+            if let Some(used) = code_span_len(rest) {
+                out.push_str(&rest[..used]);
+                i += used;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("<!--") {
+            if let Some(end) = after.find("-->") {
+                i += "<!--".len() + end + "-->".len();
+                continue;
+            }
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// Strip control characters that would render as tofu and turn Unicode line/
 /// paragraph separators into spaces. Code fences keep their bytes verbatim.
 pub(crate) fn clean_text(s: &str) -> String {
@@ -544,6 +583,10 @@ fn strip_hanging_indent(line: &str) -> &str {
 /// Extract mermaid fences, GFM tables and top-level paragraphs from `md`,
 /// rewriting relative image links against `doc_dir`.
 pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
+    // A bare CR is a line ending exactly like LF, so normalize the whole
+    // document once before splitting lines. Later paths that re-normalize are
+    // then no-ops.
+    let md = normalize_newlines(md);
     let mut out = String::with_capacity(md.len());
     let mut diagrams = HashMap::new();
     let mut tables = HashMap::new();
@@ -682,6 +725,27 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             i = j;
                             continue;
                         }
+                        // A table-shaped block our parser rejected (for example
+                        // `-:-` in the delimiter row) must not be handed to the
+                        // library, whose table parser is more lenient. Indent it
+                        // into a verbatim block so it renders as literal text.
+                        let rejected = block.len() >= 2 && {
+                            let cols = split_row(block[0]).len();
+                            cols > 0 && looks_like_delimiter_row(block[1], cols)
+                        };
+                        if rejected {
+                            if !out.is_empty() && !out.ends_with("\n\n") {
+                                out.push('\n');
+                            }
+                            for l in &block {
+                                out.push_str("    ");
+                                out.push_str(l);
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                            i = j;
+                            continue;
+                        }
                     }
                     // List block: a marker at column 0 opens it, indented
                     // markers nest, indented non-markers continue the item.
@@ -764,14 +828,14 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         }
                         // CRLF safe: each line is trimmed at its end, then joined.
                         let joined = expand_links(
-                            &clean_text(
+                            &strip_html_comments(&clean_text(
                                 &lines[i..j]
                                     .iter()
                                     .enumerate()
                                     .map(|(k, l)| paragraph_line(l, k + 1 < j - i))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
-                            ),
+                            )),
                             &refs,
                         );
                         // A paragraph that is only one local image becomes a
@@ -1096,6 +1160,17 @@ fn split_row(line: &str) -> Vec<String> {
     cells
 }
 
+/// Whether `line` has the shape of a GFM delimiter row (only `-` and `:`
+/// cells) with `cols` cells, even if a cell is invalid like `-:-`. Used to stop
+/// the library from accepting a table we rejected.
+fn looks_like_delimiter_row(line: &str, cols: usize) -> bool {
+    let cells = split_row(line);
+    cells.len() == cols
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
+}
+
 fn is_delim_cell(c: &str) -> bool {
     let core = c.strip_prefix(':').unwrap_or(c);
     let core = core.strip_suffix(':').unwrap_or(core);
@@ -1246,9 +1321,12 @@ fn parse_list_block(lines: &[&str], start: usize) -> Option<(usize, ListSpec)> {
             break;
         }
         if let Some((indent, kind, text)) = list_marker(line) {
-            // Only even indents relative to the base are item markers: a marker
-            // deeper by an odd count ends the block and stays on the library path.
-            if indent < base || (indent - base) % 2 == 1 {
+            // Only indents at least two columns relative to the base are item
+            // markers: a one-space marker is ambiguous and stays on the library
+            // path. Any deeper even/odd indent nests, so a child aligned to an
+            // ordered item's content column (`  2. ` → five spaces) stays a
+            // list instead of falling through to indented code.
+            if indent < base || indent - base < 2 {
                 break;
             }
             let depth = ((indent - base) / 2).min(5) as u8;
@@ -1404,6 +1482,11 @@ fn collect_reference_definitions(
             continue;
         };
         let id = normalize_ref(&rest[..end]);
+        // `[^1]: text` is a footnote definition, not a link reference. Leaving
+        // it unclaimed keeps the text visible as prose instead of dropping it.
+        if id.starts_with('^') {
+            continue;
+        }
         let target = rest[end + 2..].trim();
         let url = image_target(target).unwrap_or("");
         if id.is_empty() || url.is_empty() {
@@ -1787,6 +1870,12 @@ mod tests {
             assert_eq!(slug("snake_case and-dash"), "snake_case-and-dash");
             assert_eq!(slug("日本語 Heading"), "日本語-heading");
         }
+
+        #[test]
+        fn anchor_slug_ignores_link_destination() {
+            let text = "Heading with `code`, *emphasis*, [link](https://example.com) & <b>html</b> & \"quotes\"";
+            assert_eq!(slug(text), "heading-with-code-emphasis-link--html--quotes");
+        }
     }
 
     mod hard_break {
@@ -2123,6 +2212,20 @@ mod tests {
         }
 
         #[test]
+        fn malformed_delimiter_is_not_a_table() {
+            let md = "| a | b |\n| :-: | -:- |\n| 1 | 2 |\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.tables.is_empty());
+            assert!(
+                p.markdown
+                    .lines()
+                    .any(|l| l.starts_with("    | :-: | -:- |")),
+                "a rejected table must not reach the library unescaped: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
         fn crlf_table_extracts() {
             let md = "| a |\r\n|---|\r\n| b |\r\n";
             let p = prepare(md, Path::new("/d"));
@@ -2430,6 +2533,29 @@ mod tests {
         }
 
         #[test]
+        fn nested_bullet_inside_ordered_item_is_a_list() {
+            let md = "- Infrastructure\n  1. Kubernetes\n  2. PostgreSQL\n     - pgvector\n     - Replication\n  3. Observability\n";
+            let p = prepare(md, Path::new("/d"));
+            assert_eq!(p.lists.len(), 1, "{:?}", p.markdown);
+            let texts: Vec<&str> = p
+                .lists
+                .values()
+                .next()
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect();
+            assert!(texts.contains(&"pgvector"), "{texts:?}");
+            assert!(texts.contains(&"Replication"), "{texts:?}");
+            assert!(
+                !p.markdown.contains("     - pgvector"),
+                "nested bullet must not fall through to the library: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
         fn nested_task_item_keeps_depth_and_state() {
             let p = prepare("- [ ] induk\n  - [x] anak\n", Path::new("/d"));
             let spec = p.lists.values().next().unwrap();
@@ -2618,6 +2744,47 @@ mod tests {
             assert_eq!(
                 p.paragraphs.values().next().unwrap(),
                 "Hello world\ncontinued here\nand more"
+            );
+        }
+
+        #[test]
+        fn html_comments_are_stripped_from_prose() {
+            let md = "before <!-- hidden --> after\n\nuse `<!-- kept -->` literally\n\n```html\n<!-- in code -->\n```\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(
+                p.paragraphs.values().any(|s| s == "before  after"),
+                "{:?}",
+                p.paragraphs
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("`<!-- kept -->`")),
+                "inline code keeps the comment: {:?}",
+                p.paragraphs
+            );
+            assert!(
+                p.code.values().any(|c| c.text.contains("<!-- in code -->")),
+                "fenced code keeps the comment: {:?}",
+                p.code
+            );
+        }
+
+        #[test]
+        fn bare_cr_breaks_the_line() {
+            let md = "T-HO-021: Bare CR line\rsecond bare CR line\r\r\nT-HO-022: next paragraph\n";
+            let p = prepare(md, Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 2, "{:?}", p.paragraphs);
+            let first = p
+                .paragraphs
+                .values()
+                .find(|s| s.contains("T-HO-021"))
+                .expect("first paragraph");
+            assert_eq!(first, "T-HO-021: Bare CR line\nsecond bare CR line");
+            assert!(
+                p.paragraphs.values().any(|s| s == "T-HO-022: next paragraph"),
+                "{:?}",
+                p.paragraphs
             );
         }
 
@@ -2945,6 +3112,24 @@ mod tests {
         }
 
         #[test]
+        fn footnote_definitions_are_not_code() {
+            let md = "first[^1] and second[^long].\n\n[^1]: Simple footnote.\n[^long]: Footnote with multiple blocks.\n\n    Indented continuation paragraph.\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(
+                p.paragraphs.values().any(|s| s.contains("Simple footnote.")),
+                "definition text must stay visible: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Footnote with multiple blocks.")),
+                "second definition text must stay visible: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
         fn code_spans_skip_reference_and_autolink_rewriting() {
             let md = "see ``[r] https://x.test`` and [r]\n\n[r]: https://example.com\n";
             let p = prepare(md, Path::new("/d"));
@@ -3213,6 +3398,24 @@ mod audit_regressions {
         let text = read_doc(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(text, "# Title\n");
+    }
+
+    #[test]
+    fn three_tildes_are_not_strikethrough() {
+        let runs = crate::justify::parse_inline(
+            "T-GF-010: ~~one tilde~~ and ~~~three tildes inline~~~ (spec: only 1 or 2 tildes).",
+        );
+        assert!(
+            runs.iter()
+                .all(|run| !matches!(run.kind, crate::justify::RunKind::Strike)
+                    || !run.text.contains("three")),
+            "{runs:?}"
+        );
+        let visible: String = runs.iter().map(|run| run.text.as_str()).collect();
+        assert!(
+            visible.contains("~~~three tildes inline~~~"),
+            "{visible:?}"
+        );
     }
 
     #[test]
