@@ -31,7 +31,7 @@ const MAX_MERMAID_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHROMIUM_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Cache-key version: bump when the render page or mermaid version changes.
-pub const RENDER_VERSION: &str = "6-mermaid12.3.0-htmlLabelsOff-2x-strict-svg-catppuccin-firacode";
+pub const RENDER_VERSION: &str = "7-mermaid12.3.0-htmlLabelsOff-2x-strict-svg-catppuccin-firacode";
 
 /// Colour theme used for the window and diagram renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +377,8 @@ impl Renderer {
             theme.as_str(),
             std::process::id()
         ));
-        let page = build_html(&self.mermaid_js, source, theme);
+        let source = strip_quoted_sequence_aliases(source);
+        let page = build_html(&self.mermaid_js, &source, theme);
         fs::write(&html, &page).map_err(|e| RenderError::HtmlWrite(e.to_string()))?;
 
         let out = self.run_chromium(&chromium, &html);
@@ -888,6 +889,61 @@ mermaid.render(\"d\", document.getElementById(\"src\").textContent)\n\
         vars = crate::theme::mermaid_variables(theme),
         family = crate::fonts::FAMILY
     )
+}
+
+/// Mermaid 12.3 keeps the double quotes around a sequence participant alias in
+/// the rendered SVG, so drop them before rendering. Only a whole alias that is
+/// wrapped in quotes is rewritten; the inner text and every other line stay
+/// byte-for-byte unchanged.
+fn strip_quoted_sequence_aliases(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_sequence = false;
+    for line in source.split_inclusive('\n') {
+        if !in_sequence {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("%%") {
+                if let Some(rest) = trimmed.strip_prefix("sequenceDiagram") {
+                    in_sequence = rest.is_empty() || rest.starts_with(char::is_whitespace);
+                }
+            }
+            out.push_str(line);
+            continue;
+        }
+        match strip_quoted_alias_line(line) {
+            Some(rewritten) => out.push_str(&rewritten),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+fn strip_quoted_alias_line(line: &str) -> Option<String> {
+    let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    };
+    let indent_len = body.len() - body.trim_start().len();
+    let indent = &body[..indent_len];
+    let rest = &body[indent_len..];
+    let core = rest.trim_end();
+    let trailing = &rest[core.len()..];
+    let stmt = core.strip_prefix("create ").unwrap_or(core);
+    let after_keyword = stmt
+        .strip_prefix("participant ")
+        .or_else(|| stmt.strip_prefix("actor "))?;
+    let (_, alias) = after_keyword.split_once(" as ")?;
+    if alias.len() < 2 || !alias.starts_with('"') || !alias.ends_with('"') {
+        return None;
+    }
+    let cut = core.len() - alias.len();
+    Some(format!(
+        "{indent}{}{}{trailing}{ending}",
+        &core[..cut],
+        &alias[1..alias.len() - 1]
+    ))
 }
 
 fn slice_svg(stdout: &str) -> Option<&str> {
@@ -1490,6 +1546,24 @@ mod tests {
             assert!(html.contains(crate::theme::mermaid_variables(Theme::Dark)));
             assert!(html.contains("themeVariables:{"));
             assert!(!html.contains("theme:\"dark\""));
+        }
+
+        #[test]
+        fn quoted_participant_alias_loses_its_quotes() {
+            let src = "sequenceDiagram\n    participant A as \"Service A (v2.1)\"\n    create participant B as Temporary<br/>Worker\n    A->>B: spawn\n";
+            let out = strip_quoted_sequence_aliases(src);
+            assert!(
+                out.contains("participant A as Service A (v2.1)\n"),
+                "{out:?}"
+            );
+            assert!(
+                out.contains("create participant B as Temporary<br/>Worker\n"),
+                "{out:?}"
+            );
+            assert!(!out.contains("\"Service A"), "{out:?}");
+            // A quoted alias outside a sequence diagram is not ours to rewrite.
+            let flow = "graph TD;\n    participant A as \"X\"\n";
+            assert_eq!(strip_quoted_sequence_aliases(flow), flow);
         }
 
         #[test]

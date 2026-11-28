@@ -173,12 +173,12 @@ static MERMAID_VARS: LazyLock<[String; 2]> =
 fn mermaid_vars(p: &Palette) -> String {
     let h = |c: Rgb| c.to_hex();
     format!(
-        "background:\"{}\",primaryColor:\"{}\",primaryTextColor:\"{}\",primaryBorderColor:\"{}\",lineColor:\"{}\",secondaryColor:\"{}\",tertiaryColor:\"{}\",textColor:\"{}\",mainBkg:\"{}\",nodeBorder:\"{}\",clusterBkg:\"{}\",clusterBorder:\"{}\",titleColor:\"{}\",edgeLabelBackground:\"{}\",actorBkg:\"{}\",actorBorder:\"{}\",actorTextColor:\"{}\",signalColor:\"{}\",signalTextColor:\"{}\",labelBoxBkgColor:\"{}\",labelBoxBorderColor:\"{}\",noteBkgColor:\"{}\",noteTextColor:\"{}\",noteBorderColor:\"{}\"",
+        "background:\"{}\",primaryColor:\"{}\",primaryTextColor:\"{}\",primaryBorderColor:\"{}\",lineColor:\"{}\",secondaryColor:\"{}\",tertiaryColor:\"{}\",textColor:\"{}\",mainBkg:\"{}\",nodeBorder:\"{}\",clusterBkg:\"{}\",clusterBorder:\"{}\",titleColor:\"{}\",edgeLabelBackground:\"{}\",actorBkg:\"{}\",actorBorder:\"{}\",actorTextColor:\"{}\",signalColor:\"{}\",signalTextColor:\"{}\",labelBoxBkgColor:\"{}\",labelBoxBorderColor:\"{}\",noteBkgColor:\"{}\",noteTextColor:\"{}\",noteBorderColor:\"{}\",sequenceNumberColor:\"{}\"",
         h(p.base), h(p.surface0), h(p.text), h(p.overlay1), h(p.overlay2),
         h(p.mantle), h(p.crust), h(p.text), h(p.surface0), h(p.overlay1),
         h(p.mantle), h(p.surface1), h(p.text), h(p.base), h(p.surface0),
         h(p.overlay1), h(p.text), h(p.text), h(p.text), h(p.surface0),
-        h(p.overlay1), h(p.yellow), h(p.base), h(p.yellow),
+        h(p.overlay1), h(p.yellow), h(p.base), h(p.yellow), h(p.base),
     )
 }
 
@@ -211,6 +211,53 @@ mod tests {
             let d = visuals(Theme::Dark);
             assert!(d.dark_mode);
             assert_eq!(d.panel_fill, palette(Theme::Dark).base.into());
+        }
+
+        fn variable<'a>(vars: &'a str, key: &str) -> Option<&'a str> {
+            let pat = format!("{key}:\"");
+            let start = vars.find(&pat)? + pat.len();
+            let end = start + vars[start..].find('"')?;
+            Some(&vars[start..end])
+        }
+
+        fn rgb(hex: &str) -> (f64, f64, f64) {
+            let h = hex.trim_start_matches('#');
+            let channel = |i: usize| {
+                let v = u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            (channel(0), channel(2), channel(4))
+        }
+
+        fn luminance(hex: &str) -> f64 {
+            let (r, g, b) = rgb(hex);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        fn contrast(a: &str, b: &str) -> f64 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        #[test]
+        fn sequence_number_colour_contrasts_with_the_badge() {
+            // Mermaid fills the autonumber badge circle with `textColor` and the
+            // digit with `sequenceNumberColor`; its derived default is illegible.
+            for theme in [Theme::Light, Theme::Dark] {
+                let vars = mermaid_variables(theme);
+                let number = variable(vars, "sequenceNumberColor")
+                    .expect("mermaid_variables must set sequenceNumberColor");
+                let badge = variable(vars, "textColor").expect("textColor is set");
+                let ratio = contrast(number, badge);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: sequence number {number} on badge {badge} is {ratio:.2}:1"
+                );
+            }
         }
 
         #[test]

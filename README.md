@@ -51,7 +51,7 @@ jr --clean-cache --all    # also Chromium and cached fonts (~132 MB)
 
 Colors are [Catppuccin](https://catppuccin.com/palette/): Latte for the light
 theme, Macchiato for the dark theme. Window chrome and mermaid diagrams use the
-same palette.
+same palette; the viewer's theme wins over a diagram's frontmatter `theme:`.
 - A missing file, a directory, or a non-UTF-8 file prints a readable error to
   stderr and exits with status `2` (no window).
 - Clicking an `http(s)`/`mailto` link copies its URL and shows a `link copied`
