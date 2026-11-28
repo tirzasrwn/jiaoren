@@ -45,6 +45,7 @@ j / ↓            scroll down one line
 k / ↑            scroll up one line
 d / u            scroll half a page down / up
 space / b        scroll a page down / up
+pgdn / pgup      page down / up (same as space / b, repeats)
 gg / G           jump to the top / bottom
 h / l            pan left / right (shift+←/→ too)
 + / = / -        zoom in / out

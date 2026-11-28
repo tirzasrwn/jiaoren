@@ -170,6 +170,8 @@ pub(crate) fn repeats_while_held(key: Key) -> bool {
             | Key::U
             | Key::B
             | Key::Space
+            | Key::PageUp
+            | Key::PageDown
             | Key::OpenCurlyBracket
             | Key::CloseCurlyBracket
             | Key::ArrowUp
@@ -217,6 +219,10 @@ pub fn apply_key(
         Key::U if !modifiers.any() => Some(Action::ScrollPages(-0.5)),
         Key::Space if !modifiers.any() => Some(Action::ScrollPages(1.0)),
         Key::B if !modifiers.any() => Some(Action::ScrollPages(-1.0)),
+        // Page keys are what a vim/zathura user presses; same actions as
+        // `space` and `b`, and they repeat while held.
+        Key::PageDown if !modifiers.any() => Some(Action::ScrollPages(1.0)),
+        Key::PageUp if !modifiers.any() => Some(Action::ScrollPages(-1.0)),
         // `+` is Shift+= on most layouts, so it must accept the shift.
         Key::Plus | Key::Equals
             if modifiers.is_none() || modifiers.matches_exact(Modifiers::SHIFT) =>
@@ -407,6 +413,38 @@ mod tests {
                 apply_key_event(&mut s, Key::Space, Modifiers::NONE, true, now),
                 Some(Action::ScrollPages(1.0))
             );
+        }
+
+        #[test]
+        fn pagedown_scrolls_a_page() {
+            let mut s = KeyState::default();
+            let now = std::time::Instant::now();
+            assert_eq!(
+                apply_key(&mut s, Key::PageDown, Modifiers::NONE, now),
+                Some(Action::ScrollPages(1.0))
+            );
+            // Same repeat behaviour as `space`: a held key keeps paging.
+            assert_eq!(
+                apply_key_event(&mut s, Key::PageDown, Modifiers::NONE, true, now),
+                Some(Action::ScrollPages(1.0))
+            );
+            // Chords stay with the window manager, like every scroll key.
+            assert_eq!(apply_key(&mut s, Key::PageDown, Modifiers::CTRL, now), None);
+        }
+
+        #[test]
+        fn pageup_scrolls_a_page_back() {
+            let mut s = KeyState::default();
+            let now = std::time::Instant::now();
+            assert_eq!(
+                apply_key(&mut s, Key::PageUp, Modifiers::NONE, now),
+                Some(Action::ScrollPages(-1.0))
+            );
+            assert_eq!(
+                apply_key_event(&mut s, Key::PageUp, Modifiers::NONE, true, now),
+                Some(Action::ScrollPages(-1.0))
+            );
+            assert_eq!(apply_key(&mut s, Key::PageUp, Modifiers::CTRL, now), None);
         }
 
         #[test]
@@ -826,6 +864,7 @@ mod modifier_guard {
             (Key::D, Modifiers::CTRL),
             (Key::H, Modifiers::CTRL),
             (Key::L, Modifiers::ALT),
+            (Key::K, Modifiers::ALT),
             (Key::Q, Modifiers::COMMAND),
         ] {
             assert_eq!(apply_key(&mut s, key, modifiers, now()), None, "{key:?}");
