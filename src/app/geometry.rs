@@ -3,6 +3,8 @@
 
 use crate::mermaid::Theme;
 
+use super::raster::{MAX_TEXTURE_PIXELS, MAX_TEXTURE_SIDE};
+
 /// Identity of one raster: diagram, theme, resolution bucket and display
 /// density (rounded to two decimals) so a DPI change never serves a stale
 /// image. Matches the `(id, theme, bucket, ppp_rounded_2dp)` interface.
@@ -401,7 +403,9 @@ pub(crate) fn image_display_size(
 
 /// Resolution bucket that covers `scale` ([`diagram_display_size`]'s width in
 /// points divided by the intrinsic width), clamped to the raster budget in
-/// device pixels: each side ≤ 8192 px and ≤ 16 Mpx of pixels. `ppp` converts
+/// device pixels: each side ≤ [`MAX_TEXTURE_SIDE`](super::raster::MAX_TEXTURE_SIDE)
+/// and ≤ [`MAX_TEXTURE_PIXELS`](super::raster::MAX_TEXTURE_PIXELS) of pixels.
+/// `ppp` converts
 /// the SVG's CSS units to device pixels, so it must not also appear in
 /// `scale` — one `ppp` factor, at texture creation ([`bucket_scale`]).
 /// Rounding up keeps the raster at least as sharp as the display. Non-finite
@@ -418,9 +422,10 @@ pub(crate) fn bucket_for_scale(scale: f32, iw: f32, ih: f32, ppp: f32) -> u16 {
         return 1;
     }
     let (pw, ph) = (iw * ppp, ih * ppp);
-    let side = (8192.0 / pw).floor().min((8192.0 / ph).floor());
+    let side = MAX_TEXTURE_SIDE as f32;
+    let side = (side / pw).floor().min((side / ph).floor());
     // `pw * ph` is finite and positive here, so the area cap is defined.
-    let area = (16_000_000.0 / (pw * ph)).sqrt().floor();
+    let area = (MAX_TEXTURE_PIXELS / (pw * ph)).sqrt().floor();
     let bucket = scale.ceil().max(1.0).min(side).min(area).max(1.0);
     // The budget caps keep this below u16::MAX (≤ 4000 even for a 1×1 SVG).
     bucket as u16

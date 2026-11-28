@@ -23,13 +23,15 @@ pub(crate) struct RasterJob {
     pub(crate) scale: f32,
 }
 
-/// Longest side the GPU texture accepts; egui rejects (and panics on) larger
-/// images. Huge diagrams are scaled down instead of uploaded at full size.
-pub(crate) const MAX_TEXTURE_SIDE: u32 = 16384;
+/// Longest side of a diagram texture, in device pixels; egui rejects (and
+/// panics on) larger images. Huge diagrams are scaled down instead of uploaded
+/// at full size. [`super::geometry::bucket_for_scale`] clamps the bucket to this
+/// same number before a raster job is queued, so the two must not drift apart.
+pub(crate) const MAX_TEXTURE_SIDE: u32 = 8192;
 
-/// Total RGBA pixels allowed per raster (32 MiB at 4 bytes per pixel). The side
-/// cap alone still allows a 16384×16384 = 1 GiB texture.
-pub(crate) const MAX_TEXTURE_PIXELS: f32 = 32_000_000.0;
+/// Total RGBA pixels allowed per raster (16 Mpx ≈ 64 MiB at 4 bytes per pixel).
+/// The side cap alone still allows a 8192×8192 = 256 MiB texture.
+pub(crate) const MAX_TEXTURE_PIXELS: f32 = 16_000_000.0;
 
 /// `scale` reduced so neither side exceeds [`MAX_TEXTURE_SIDE`] and the pixel
 /// budget is respected.
@@ -171,6 +173,25 @@ mod tests {
             );
             let _ = std::fs::remove_file(&p);
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_caps {
+    use super::super::geometry::bucket_for_scale;
+    use super::{MAX_TEXTURE_PIXELS, MAX_TEXTURE_SIDE};
+
+    #[test]
+    fn raster_and_geometry_share_one_cap_set() {
+        // `geometry::bucket_for_scale` clamps the bucket to these numbers
+        // before a raster job is queued, so the raster cap must not be looser.
+        assert_eq!(MAX_TEXTURE_SIDE, 8192);
+        assert_eq!(MAX_TEXTURE_PIXELS, 16_000_000.0);
+        // The shared area budget is what buckets the 1000× 10x10 diagram.
+        assert_eq!(
+            f32::from(bucket_for_scale(1000.0, 10.0, 10.0, 1.0)),
+            (MAX_TEXTURE_PIXELS / 100.0).sqrt().floor()
+        );
     }
 }
 

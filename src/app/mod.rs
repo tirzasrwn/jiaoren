@@ -165,7 +165,27 @@ fn same_file(event: &Path, doc: &Path) -> bool {
 /// First-run download progress shown in the status line.
 enum DownloadMsg {
     Status(String),
-    Done(Result<(), String>),
+    Done(Result<(), DownloadError>),
+}
+
+/// Which first-run download failed. Mermaid diagrams need both Chromium and
+/// mermaid.js, so the banner must name the part that actually failed instead of
+/// blaming Chromium for everything.
+enum DownloadError {
+    Chromium(String),
+    MermaidJs(String),
+}
+
+/// Banner text for a failed first-run download.
+fn download_banner(err: &DownloadError) -> String {
+    match err {
+        DownloadError::Chromium(e) => {
+            format!("warning: chromium not found — mermaid diagrams will not render ({e})")
+        }
+        DownloadError::MermaidJs(e) => {
+            format!("warning: mermaid.js download failed — mermaid diagrams will not render ({e})")
+        }
+    }
 }
 
 /// Renders an HTML placeholder through the diagram, table or paragraph UI.
@@ -188,6 +208,34 @@ const PATH_STATUS_DURATION: Duration = Duration::from_millis(4000);
 /// How many document positions the state file remembers. `]`/`[` restores the
 /// files it has seen, oldest entries fall off first.
 pub(crate) const MAX_POSITIONS: usize = 32;
+
+/// Decode `%XX` escapes as UTF-8, keeping malformed escapes verbatim. A link
+/// fragment arrives percent-encoded (`#my%20heading`, `#Caf%C3%A9`).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalise a link fragment the way headings are recorded: percent-decode it,
+/// then apply the heading slug rules, so `#Getting-Started`, `#my%20heading`
+/// and `#Caf%C3%A9` all reach the heading `doc::slug` named.
+fn anchor_key(fragment: &str) -> String {
+    crate::doc::slug(&percent_decode(fragment.trim_start_matches('#')))
+}
 
 /// Whether a link click this frame asked for the `link copied` chip.
 fn take_link_copied(ctx: &egui::Context) -> bool {
@@ -235,6 +283,21 @@ fn step_document(files: &[PathBuf], current: &Path, delta: isize) -> Option<Path
     let len = files.len() as isize;
     let next = (index as isize + delta).rem_euclid(len) as usize;
     files.get(next).cloned()
+}
+
+/// Read the document `delta` steps from `current`, before the caller commits to
+/// it. On error the current document is left untouched, so `navigate` never
+/// shows the previous text under the failed file's path; the message names the
+/// file and keeps the read error's cause.
+fn next_document(
+    files: &[PathBuf],
+    current: &Path,
+    delta: isize,
+) -> Result<(PathBuf, String), String> {
+    let next = step_document(files, current, delta)
+        .ok_or_else(|| "no other markdown files in this folder".to_string())?;
+    let text = read_doc(&next).map_err(|e| format!("cannot open {}: {e}", next.display()))?;
+    Ok((next, text))
 }
 
 /// Hand `url` to the desktop opener without a shell. `$BROWSER` wins, then the
@@ -656,8 +719,8 @@ pub(crate) struct App {
     /// Text and diagram zoom factor.
     pub zoom: f32,
     error: Option<String>,
-    /// Why Chromium is unavailable, when auto-install failed.
-    chromium_error: Option<String>,
+    /// Why the first-run Chromium or mermaid.js download failed, when it did.
+    download_error: Option<DownloadError>,
     cache: CommonMarkCache,
     diagrams: Rc<RefCell<DiagramUi>>,
     tables: Rc<RefCell<TableUi>>,
@@ -742,6 +805,8 @@ pub(crate) struct App {
     download_rx: Option<mpsc::Receiver<DownloadMsg>>,
     /// Current download phase text while `download_rx` is live.
     download_status: Option<String>,
+    /// Debounced disk write for the in-memory prefs.
+    prefs_save: crate::prefs::SaveDebounce,
 }
 
 impl App {
@@ -810,7 +875,6 @@ impl App {
         // First-run Chromium and mermaid.js downloads run in the background so
         // the window opens immediately and the same status line that reports
         // font progress also reports these. Diagram work waits for them.
-        let chromium_error = None;
         let (download_tx, download_rx) = mpsc::channel();
         let download_cache = renderer.cache_dir.clone();
         let download_js = renderer.mermaid_js.clone();
@@ -820,16 +884,18 @@ impl App {
                 let _ = download_tx.send(DownloadMsg::Status(text.to_string()));
                 download_ctx.request_repaint();
             };
-            let result = ensure_chromium_with(&download_cache, &mut send).and_then(|path| {
-                let renderer = Renderer {
-                    chromium: Some(path),
-                    mermaid_js: download_js,
-                    cache_dir: download_cache.clone(),
-                };
-                renderer
-                    .ensure_mermaid_js_with(&mut send)
-                    .map_err(|e| e.to_string())
-            });
+            let result = ensure_chromium_with(&download_cache, &mut send)
+                .map_err(|e| DownloadError::Chromium(e.to_string()))
+                .and_then(|path| {
+                    let renderer = Renderer {
+                        chromium: Some(path),
+                        mermaid_js: download_js,
+                        cache_dir: download_cache.clone(),
+                    };
+                    renderer
+                        .ensure_mermaid_js_with(&mut send)
+                        .map_err(|e| DownloadError::MermaidJs(e.to_string()))
+                });
             let _ = download_tx.send(DownloadMsg::Done(result));
             download_ctx.request_repaint();
         });
@@ -911,7 +977,7 @@ impl App {
             theme,
             zoom: prefs.zoom,
             error: None,
-            chromium_error,
+            download_error: None,
             cache: CommonMarkCache::default(),
             diagrams,
             tables,
@@ -957,32 +1023,40 @@ impl App {
             font_progress: None,
             download_rx: Some(download_rx),
             download_status: None,
+            prefs_save: crate::prefs::SaveDebounce::default(),
         }
     }
 
     /// Re-read the document, keeping the previous state if reading fails.
     pub fn load(&mut self) {
         match read_doc(&self.path) {
-            Ok(text) => {
-                self.prepared = prepare(&text, parent_dir(&self.path));
-                self.source = text;
-                self.error = None;
-            }
+            Ok(text) => self.install(text),
             Err(e) => self.error = Some(e.to_string()),
         }
     }
 
+    /// Install already-read `text` as the current document.
+    fn install(&mut self, text: String) {
+        self.prepared = prepare(&text, parent_dir(&self.path));
+        self.source = text;
+        self.error = None;
+    }
+
     /// Reload the document and rebuild every placeholder cache.
     pub fn reload(&mut self) {
-        self.reload_from_disk(false);
+        self.reload_from_disk(false, None);
     }
 
     /// Reload and rebuild the caches. `navigating` skips the reading anchor:
-    /// `]`/`[` supply a saved position instead.
-    fn reload_from_disk(&mut self, navigating: bool) {
+    /// `]`/`[` supply a saved position instead. `text` is the already-read
+    /// source for a navigation, or `None` to read the current path.
+    fn reload_from_disk(&mut self, navigating: bool, text: Option<String>) {
         self.reload_anchor = self.capture_anchor(navigating);
         let old_toc = self.prepared.toc.clone();
-        self.load();
+        match text {
+            Some(text) => self.install(text),
+            None => self.load(),
+        }
         crate::justify::clear_inline_cache();
         self.cache = CommonMarkCache::default();
         let sources = self.prepared.diagrams.clone();
@@ -1020,10 +1094,28 @@ impl App {
     }
 
     /// Remember the current zoom, theme and this document's reading position.
+    /// The in-memory list updates now; the disk write is debounced by
+    /// [`Self::prefs_tick`] so a held `+` cannot rewrite the database per key.
     fn save_prefs(&mut self) {
         self.positions.retain(|(path, _)| path != &self.path);
         self.positions.insert(0, (self.path.clone(), self.scroll_y));
         self.positions.truncate(MAX_POSITIONS);
+        self.prefs_save.mark(Instant::now());
+    }
+
+    /// Write the preferences once the debounce window has elapsed.
+    fn prefs_tick(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.prefs_save.take_due(now) {
+            self.persist_prefs();
+        }
+        if let Some(wait) = self.prefs_save.remaining(now) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// The one place the database is written.
+    fn persist_prefs(&self) {
         crate::prefs::save(self.zoom, self.theme, &self.positions);
     }
 
@@ -1032,9 +1124,15 @@ impl App {
     fn navigate(&mut self, delta: isize) {
         let dir = parent_dir(&self.path).to_path_buf();
         let files = documents_in(&dir);
-        let Some(next) = step_document(&files, &self.path, delta) else {
-            self.set_status("no other markdown files in this folder");
-            return;
+        // Read the target before committing to it: a failed load keeps this
+        // document, its path and the status line truthful instead of showing
+        // the old text under the new file's name.
+        let (next, text) = match next_document(&files, &self.path, delta) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.set_status_for(msg, PATH_STATUS_DURATION);
+                return;
+            }
         };
         // Remember where this document was left before switching away.
         self.save_prefs();
@@ -1060,7 +1158,7 @@ impl App {
         self.pad = None;
         self.scroll_bottom = false;
         self.autoscroll = 0.0;
-        self.reload_from_disk(true);
+        self.reload_from_disk(true, Some(text));
         // A different document starts with no search and a fresh index.
         self.search.borrow_mut().reset();
         self.toc.reset();
@@ -1123,7 +1221,7 @@ impl App {
                 Ok(()) if had_progress && self.font_rx.is_none() => {
                     self.set_status("downloads ready");
                 }
-                Err(msg) => self.chromium_error = Some(msg),
+                Err(msg) => self.download_error = Some(msg),
                 Ok(()) => {}
             }
             ctx.request_repaint();
@@ -1524,10 +1622,14 @@ impl App {
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_prefs();
+        if self.prefs_save.flush() {
+            self.persist_prefs();
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_downloads(ctx);
+        self.prefs_tick(ctx);
         self.diagrams.borrow_mut().poll(ctx);
         self.images.borrow_mut().poll(ctx);
         self.watch_tick(ctx);
@@ -1596,7 +1698,7 @@ impl eframe::App for App {
             .ctx()
             .data_mut(|d| d.remove_temp::<String>(egui::Id::new("jiaoren-anchor")))
         {
-            if let Some(block) = self.search.borrow().anchor_block(&slug) {
+            if let Some(block) = self.search.borrow().anchor_block(&anchor_key(&slug)) {
                 self.jumps.record(self.scroll_y);
                 self.jump_to = Some(block);
                 ui.ctx().request_repaint();
@@ -1994,13 +2096,8 @@ impl eframe::App for App {
             // in the left margin and the gaps between blocks.
             ui.style_mut().interaction.selectable_labels = false;
 
-            if let Some(reason) = &self.chromium_error {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!(
-                        "warning: chromium not found — mermaid diagrams will not render ({reason})"
-                    ),
-                );
+            if let Some(err) = &self.download_error {
+                ui.colored_label(egui::Color32::YELLOW, download_banner(err));
             }
             if let Some(err) = &self.error {
                 ui.colored_label(egui::Color32::RED, err);
@@ -2657,8 +2754,46 @@ mod tests {
         }
     }
 
+    mod anchors {
+        use super::super::anchor_key;
+
+        #[test]
+        fn fragments_are_normalised_like_recorded_slugs() {
+            assert_eq!(anchor_key("Getting-Started"), "getting-started");
+            assert_eq!(anchor_key("My Heading"), "my-heading");
+            assert_eq!(anchor_key("my%20heading"), "my-heading");
+            assert_eq!(anchor_key("Caf%C3%A9"), "café");
+            // A malformed escape stays literal and then follows the slug rules.
+            assert_eq!(anchor_key("bad%zz"), "badzz");
+            assert_eq!(anchor_key("100%"), "100");
+        }
+
+        #[test]
+        fn a_suffixed_fragment_is_not_re_slugged() {
+            assert_eq!(anchor_key("same-1"), "same-1");
+        }
+    }
+
+    mod download_banner {
+        use super::super::{download_banner, DownloadError};
+
+        #[test]
+        fn banner_names_the_part_that_failed() {
+            let chromium = download_banner(&DownloadError::Chromium("404".into()));
+            assert!(chromium.contains("chromium"), "{chromium}");
+            assert!(chromium.contains("404"), "{chromium}");
+            let js = download_banner(&DownloadError::MermaidJs("timeout".into()));
+            assert!(js.contains("mermaid.js"), "{js}");
+            assert!(
+                !js.contains("chromium"),
+                "a mermaid.js failure is not a chromium one: {js}"
+            );
+            assert!(js.contains("timeout"), "{js}");
+        }
+    }
+
     mod navigation {
-        use super::super::{documents_in, step_document};
+        use super::super::{documents_in, next_document, step_document};
         use std::path::{Path, PathBuf};
 
         fn temp_dir(tag: &str) -> PathBuf {
@@ -2706,6 +2841,31 @@ mod tests {
             );
             assert_eq!(step_document(&files, Path::new("/elsewhere/x.md"), 1), None);
             assert_eq!(step_document(&files[..1], a, 1), None);
+        }
+
+        #[test]
+        fn a_failed_read_names_the_file_and_yields_no_target() {
+            // `navigate` only assigns `self.path` after this returns Ok, so a
+            // failed target leaves the previous document (and its path) in
+            // place instead of showing it under the new name.
+            let dir = temp_dir("failed");
+            for (name, body) in [("a.md", "ok\n"), ("c.md", "also ok\n")] {
+                std::fs::write(dir.join(name), body).unwrap();
+            }
+            std::fs::write(dir.join("b.md"), [0xff, 0xfe]).unwrap();
+            let files = documents_in(&dir);
+            let current = dir.join("a.md");
+            let err = next_document(&files, &current, 1).unwrap_err();
+            assert!(err.contains("b.md"), "error names the target: {err}");
+            assert!(err.contains("UTF-8"), "error keeps the cause: {err}");
+            // A readable target still loads, so this is not dead code.
+            let (path, text) = next_document(&files, &current, -1).unwrap();
+            assert_eq!(path.file_name().unwrap(), "c.md");
+            assert_eq!(text, "also ok\n");
+            // A folder with nothing to step to keeps its own message.
+            let err = next_document(&files[..1], &current, 1).unwrap_err();
+            assert!(err.contains("no other markdown files"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
