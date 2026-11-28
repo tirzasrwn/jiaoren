@@ -1515,6 +1515,49 @@ const DROPPED_HTML_TAGS: &[&str] = &[
     "script", "style", "iframe", "object", "embed", "math", "noscript",
 ];
 
+/// Block-level elements: stripping one starts a new line so adjacent
+/// paragraphs, rows and cells do not run together.
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
 /// A tag found at the start of a raw HTML block, classified enough to decide
 /// whether its content is dropped.
 enum HtmlTag {
@@ -1588,6 +1631,28 @@ fn md_literal(c: char) -> bool {
     )
 }
 
+/// Separator emitted when a tag is stripped: a line break for block-level
+/// elements, otherwise a space only between two visible non-space characters.
+fn html_tag_separator(out: &mut String, name: &str, next: Option<char>) {
+    if HTML_BLOCK_TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+    {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return;
+    }
+    if next.is_some_and(|c| !c.is_whitespace())
+        && out.chars().next_back().is_some_and(|c| !c.is_whitespace())
+    {
+        out.push(' ');
+    }
+}
+
 /// Convert one raw HTML block to escaped plain text: tags are stripped, text is
 /// kept (and Markdown-escaped), line breaks survive, and comments/CDATA/PI/
 /// DOCTYPE plus [`DROPPED_HTML_TAGS`] content are discarded.
@@ -1602,12 +1667,18 @@ fn html_block_text(block: &str) -> String {
         };
         if c == '<' {
             if let Some((len, tag)) = html_tag_at(rest) {
+                let next = block[i + len..].chars().next();
                 match tag {
-                    HtmlTag::Open(name) if DROPPED_HTML_TAGS.contains(&name.as_str()) => {
+                    HtmlTag::Open(name)
+                        if dropped.is_none() && DROPPED_HTML_TAGS.contains(&name.as_str()) =>
+                    {
                         dropped = Some(name);
                     }
                     HtmlTag::Close(name) if dropped.as_deref() == Some(name.as_str()) => {
                         dropped = None;
+                    }
+                    HtmlTag::Open(name) | HtmlTag::Close(name) if dropped.is_none() => {
+                        html_tag_separator(&mut out, &name, next);
                     }
                     _ => {}
                 }
@@ -3725,8 +3796,41 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(
-                prose.contains("\\*\\*No blank line") || prose.contains("**No blank line"),
-                "{prose:?}"
+                prose.contains("\\*\\*No blank line: should remain literal asterisks\\*\\*"),
+                "Markdown must stay escaped: {prose:?}"
+            );
+            let runs = crate::justify::parse_inline(&prose);
+            assert!(
+                runs.iter()
+                    .all(|r| matches!(r.kind, crate::justify::RunKind::Text)),
+                "no emphasis run may come back: {runs:?}"
+            );
+        }
+
+        #[test]
+        fn raw_html_adjacent_cells_and_paragraphs_stay_separated() {
+            let p = prepare(
+                "<table>\n<tr><td>H1</td><td>Cell</td></tr>\n</table>\n",
+                Path::new("/d"),
+            );
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(prose.contains("H1\nCell"), "cells ran together: {prose:?}");
+
+            let p = prepare("<p>one</p><p>two</p>\n", Path::new("/d"));
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                prose.contains("one\ntwo"),
+                "paragraphs ran together: {prose:?}"
             );
         }
 
