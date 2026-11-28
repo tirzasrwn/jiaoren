@@ -259,11 +259,15 @@ fn flush_text(runs: &mut Vec<Run>, text: &mut String) {
     }
 }
 
-/// Decode the handful of HTML entities the library used to handle, plus the
-/// non-breaking space (rendered as a normal space: no visual line break is
-/// wanted in cells). Returns the decoded char and the bytes consumed; unknown
-/// entities start with `:` and stay literal.
+/// Decode common HTML entities, including numeric character references.
+/// Returns the decoded char and the bytes consumed; unknown entities stay
+/// literal.
 fn decode_entity(s: &str) -> Option<(char, usize)> {
+    if let Some(decoded) = decode_numeric_entity(s) {
+        return Some(decoded);
+    }
+    // ponytail: a fixed common-name set, not the full HTML5 named table; add
+    // names (or generate the table) when a document needs another one.
     for (name, ch) in [
         ("&amp;", '&'),
         ("&lt;", '<'),
@@ -272,12 +276,73 @@ fn decode_entity(s: &str) -> Option<(char, usize)> {
         ("&#39;", '\''),
         ("&apos;", '\''),
         ("&nbsp;", ' '),
+        ("&copy;", '\u{a9}'),
+        ("&reg;", '\u{ae}'),
+        ("&trade;", '\u{2122}'),
+        ("&hellip;", '\u{2026}'),
+        ("&mdash;", '\u{2014}'),
+        ("&ndash;", '\u{2013}'),
+        ("&lsquo;", '\u{2018}'),
+        ("&rsquo;", '\u{2019}'),
+        ("&ldquo;", '\u{201c}'),
+        ("&rdquo;", '\u{201d}'),
+        ("&bull;", '\u{2022}'),
+        ("&middot;", '\u{b7}'),
+        ("&times;", '\u{d7}'),
+        ("&divide;", '\u{f7}'),
+        ("&deg;", '\u{b0}'),
+        ("&plusmn;", '\u{b1}'),
+        ("&frac12;", '\u{bd}'),
+        ("&frac14;", '\u{bc}'),
+        ("&frac34;", '\u{be}'),
+        ("&laquo;", '\u{ab}'),
+        ("&raquo;", '\u{bb}'),
+        ("&para;", '\u{b6}'),
+        ("&sect;", '\u{a7}'),
+        ("&dagger;", '\u{2020}'),
+        ("&euro;", '\u{20ac}'),
+        ("&pound;", '\u{a3}'),
+        ("&yen;", '\u{a5}'),
+        ("&cent;", '\u{a2}'),
+        ("&larr;", '\u{2190}'),
+        ("&rarr;", '\u{2192}'),
+        ("&uarr;", '\u{2191}'),
+        ("&darr;", '\u{2193}'),
+        ("&harr;", '\u{2194}'),
+        ("&ne;", '\u{2260}'),
+        ("&le;", '\u{2264}'),
+        ("&ge;", '\u{2265}'),
+        ("&infin;", '\u{221e}'),
     ] {
         if s.starts_with(name) {
             return Some((ch, name.len()));
         }
     }
     None
+}
+
+/// Decode `&#NNN;` / `&#xHH;` with the HTML5 replacement rules: zero,
+/// surrogates and out-of-range values become U+FFFD. A reference without the
+/// terminating semicolon stays literal.
+fn decode_numeric_entity(s: &str) -> Option<(char, usize)> {
+    let rest = s.strip_prefix("&#")?;
+    let (radix, digits) = match rest.strip_prefix(['x', 'X']) {
+        Some(hex) => (16, hex),
+        None => (10, rest),
+    };
+    let body = &digits[..digits.find(';')?];
+    if body.is_empty() || !body.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    // Overflow is out of range, not a parse failure.
+    let value = u32::from_str_radix(body, radix).unwrap_or(u32::MAX);
+    let ch = match value {
+        0 | 0xD800..=0xDFFF => '\u{fffd}',
+        v if v > 0x10FFFF => '\u{fffd}',
+        v => char::from_u32(v).unwrap_or('\u{fffd}'),
+    };
+    let prefix = if radix == 16 { 3 } else { 2 };
+    Some((ch, prefix + body.len() + 1))
 }
 
 /// A delimiter run may open only when the next character is neither whitespace
@@ -1942,6 +2007,67 @@ mod tests {
                 "\"q\" 's' 't'"
             );
             assert_eq!(joined("&bogus; &amp"), "&bogus; &amp");
+        }
+
+        #[test]
+        fn decodes_numeric_and_common_named_entities() {
+            let joined = |s: &str| {
+                parse_inline(s)
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+            };
+            assert_eq!(joined("&copy; &#35; &#x1F600;"), "© # 😀");
+            assert_eq!(joined("&#X41;"), "A");
+            assert_eq!(joined("&mdash; &ndash; &hellip;"), "— – …");
+            assert_eq!(joined("&euro; &pound; &yen; &cent;"), "€ £ ¥ ¢");
+            assert_eq!(
+                joined("&larr; &rarr; &ne; &le; &ge; &infin;"),
+                "← → ≠ ≤ ≥ ∞"
+            );
+            // HTML5: NUL, out of range and surrogates become U+FFFD.
+            assert_eq!(joined("&#0;"), "\u{fffd}");
+            assert_eq!(joined("&#x110000;"), "\u{fffd}");
+            assert_eq!(joined("&#xD800;"), "\u{fffd}");
+            assert_eq!(joined("&#999999999999999999999;"), "\u{fffd}");
+        }
+
+        #[test]
+        fn malformed_numeric_entities_stay_literal() {
+            let joined = |s: &str| {
+                parse_inline(s)
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+            };
+            assert_eq!(joined("&#;"), "&#;");
+            assert_eq!(joined("&#x;"), "&#x;");
+            assert_eq!(joined("&#35"), "&#35");
+        }
+
+        #[test]
+        fn escaped_entity_decodes_once_and_bare_ampersand_survives() {
+            let joined = |s: &str| {
+                parse_inline(s)
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+            };
+            assert_eq!(joined("&amp;lt;"), "&lt;");
+            assert_eq!(joined("Tom & Jerry"), "Tom & Jerry");
+        }
+
+        #[test]
+        fn conformance_entity_line_decodes() {
+            let line = "T-CM-044: Entities: &copy; &amp; &lt;div&gt; &#35; &#x1F600; &nbsp;(nbsp) &unknown; &#0;";
+            let joined = parse_inline(line)
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>();
+            assert_eq!(
+                joined,
+                "T-CM-044: Entities: © & <div> # 😀  (nbsp) &unknown; \u{fffd}"
+            );
         }
 
         #[test]
