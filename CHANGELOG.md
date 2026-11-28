@@ -2,6 +2,46 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- HTML entities in prose (`&amp;`, `&nbsp;`, numeric references) render as their
+  characters instead of staying literal.
+- Footnote definitions stay literal text instead of being dropped or reflowed
+  into the body.
+- Text inside block-level HTML (`<div>`, `<table>`, …) is kept and drawn instead
+  of disappearing.
+- Downloaded Chromium archives respect the size cap and are queued FIFO, so a
+  stale partial install cannot jump ahead of a good one.
+- The cache index ignores symlinks that point outside the cache and no longer
+  records private paths in its metadata.
+- One mermaid.js download is shared by every window instead of each instance
+  fetching its own copy.
+- A failed Mermaid render is retried once, the browser process tree is killed
+  after a timeout, and an oversized error message is truncated instead of
+  flooding the document.
+- `#fragment` links resolve like GitHub anchors: uppercase, spaces and
+  percent-encoded fragments (`#Getting-Started`, `#my%20heading`) reach their
+  heading, and duplicate headings answer to `-1`, `-2`, …
+- A file that cannot be read (non-UTF-8, too large, unreadable) no longer
+  replaces the open document: `]`/`[` keeps the current file and reports why the
+  target failed.
+- A failed mermaid.js download is reported as such instead of blaming Chromium.
+- Zoom and theme changes are written to the database once after a short pause,
+  not on every key press.
+
+### Changed
+
+- `esc`/`ctrl+c` help and README now match the code: the search prompt is
+  cancelled before the selection is copied.
+- `]`/`[` documentation says a new file opens at the top and a revisit returns
+  to the saved position.
+- The audit suite describes Mermaid output as a static SVG (animations are not
+  run) instead of a suspended-animation SVG.
+- Diagram texture caps are defined once (8192 px side, 16 Mpx) and shared by the
+  raster and bucket code instead of two drifting copies.
+
 ## 0.7.3 — 2026-11-28
 
 ### Fixed

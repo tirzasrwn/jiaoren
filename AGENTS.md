@@ -8,3 +8,5 @@
   `Cargo.lock` and `CHANGELOG.md`, then tag `vX.Y.Z`, when the owner asks for a
   release. Bug fixes are patch, features minor, breaking changes major.
 - Keep changes minimal and run the local gate before claiming work is done.
+- Before a release, run `cargo audit` and once `cargo +1.95 check --locked`
+  locally (CI is not allowed here); install nothing new just for the gate.
