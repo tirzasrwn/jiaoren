@@ -15,6 +15,8 @@ pub(crate) struct CodeUi {
     /// Reading column in effect this frame; `ui.available_width()` inside the
     /// html hook is not that column.
     column: f32,
+    /// Document zoom, so the copy icon and its clearance scale with the text.
+    zoom: f32,
     /// Per-id occurrence counter so identical code blocks get distinct ids.
     occurrences: HashMap<String, usize>,
     /// Set when a block's copy button was clicked this frame.
@@ -86,6 +88,7 @@ impl CodeUi {
         CodeUi {
             specs,
             column: 0.0,
+            zoom: 1.0,
             occurrences: HashMap::new(),
             copied: false,
             layouts: HashMap::new(),
@@ -96,8 +99,9 @@ impl CodeUi {
     /// runs. Also drops layouts from a previous zoom/DPI/column so the cache
     /// stays bounded without a full clear (which would re-lay out every block on
     /// every zoom step).
-    pub(crate) fn begin_frame(&mut self, ui: &egui::Ui, column: f32) {
+    pub(crate) fn begin_frame(&mut self, ui: &egui::Ui, column: f32, zoom: f32) {
         self.column = column;
+        self.zoom = zoom;
         self.occurrences.clear();
         let mono = mono_font(ui);
         let current = (
@@ -153,7 +157,7 @@ impl CodeUi {
         if !self.layouts.contains_key(&key) {
             let row_h = ui.fonts_mut(|f| f.row_height(&mono));
             let pad = row_h * 0.5;
-            let top_pad = code_top_pad(row_h);
+            let top_pad = code_top_pad(row_h, self.zoom);
             let cell = line_width(ui, "M", &mono);
             let line_count = code_lines(&spec.text).len();
             // The number column plus one cell of gap; the text starts after it.
@@ -301,10 +305,11 @@ impl CodeUi {
         // Overlay the copy icon inside the block's top-right corner, at the
         // reading-column edge for over-wide code, so it never takes layout
         // space or moves with horizontal panning.
-        let right = (rect.left() + self.column).min(rect.right()) - pad - 2.0;
+        let icon_size = 14.0 * self.zoom;
+        let right = (rect.left() + self.column).min(rect.right()) - pad - 2.0 * self.zoom;
         let icon = egui::Rect::from_min_size(
-            egui::Pos2::new(right - 14.0, rect.top() + 2.0),
-            egui::vec2(14.0, 14.0),
+            egui::Pos2::new(right - icon_size, rect.top() + 2.0 * self.zoom),
+            egui::vec2(icon_size, icon_size),
         );
         let backdrop = ui.visuals().code_bg_color;
         let (clicked, control) = widgets::copy_button_at(
@@ -387,8 +392,8 @@ pub(crate) fn content_width(column: f32, gutter: f32, pad: f32, cell: f32) -> f3
 
 /// Top padding: at least enough to clear the 14 px copy icon at the block's
 /// top-right, which would otherwise sit on the first visual row.
-pub(crate) fn code_top_pad(row_height: f32) -> f32 {
-    (row_height * 0.5).max(18.0)
+pub(crate) fn code_top_pad(row_height: f32, zoom: f32) -> f32 {
+    (row_height * 0.5).max(18.0 * zoom)
 }
 
 /// Width of the line-number gutter: as many cells as digits in the largest
@@ -631,8 +636,9 @@ mod tests {
 
         #[test]
         fn top_pad_clears_the_copy_icon() {
-            assert!(code_top_pad(17.0) >= 16.0);
-            assert_eq!(code_top_pad(40.0), 20.0);
+            assert!(code_top_pad(17.0, 1.0) >= 16.0);
+            assert_eq!(code_top_pad(40.0, 1.0), 20.0);
+            assert_eq!(code_top_pad(8.0, 0.5), 9.0);
         }
 
         #[test]

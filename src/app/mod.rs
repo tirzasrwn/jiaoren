@@ -2038,7 +2038,7 @@ impl eframe::App for App {
                         self.paragraphs.borrow_mut().begin_frame(col);
                         self.quotes.borrow_mut().begin_frame(col);
                         self.headings.borrow_mut().begin_frame(col);
-                        self.code.borrow_mut().begin_frame(ui, col);
+                        self.code.borrow_mut().begin_frame(ui, col, z);
                         self.diagrams.borrow_mut().begin_frame(col, viewport_h);
                         self.images.borrow_mut().begin_frame(col, z, viewport_h);
                         self.search.borrow_mut().begin_frame();

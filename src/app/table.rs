@@ -262,9 +262,13 @@ impl TableUi {
                 // below. The backdrop is the header fill so the rear sheet does not
                 // cut through it.
                 let bounds = ui.min_rect();
+                let icon_size = 14.0 * self.zoom;
                 let icon = egui::Rect::from_min_size(
-                    egui::pos2(bounds.right() - 16.0, bounds.top() + 2.0),
-                    egui::vec2(14.0, 14.0),
+                    egui::pos2(
+                        bounds.right() - 16.0 * self.zoom,
+                        bounds.top() + 2.0 * self.zoom,
+                    ),
+                    egui::vec2(icon_size, icon_size),
                 );
                 let (_, header_fill) = table_fills(dark);
                 let mut clicked = false;

@@ -40,22 +40,26 @@ fn paint_copy_button(
     let hovered = response.hovered() || response.has_focus();
     let visuals = ui.visuals();
     let hover_bg = visuals.widgets.hovered.weak_bg_fill;
+    // The caller sizes the rect with the document zoom; everything inside is
+    // proportional to the nominal 14 px icon so it shrinks with the text.
+    let scale = (rect.width() / 14.0).clamp(0.2, 4.0);
+    let hover_radius = CornerRadius::same((3.0 * scale).round().max(1.0) as u8);
     if hovered {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(3), hover_bg);
+        ui.painter().rect_filled(rect, hover_radius, hover_bg);
     }
     let color = if hovered {
         visuals.strong_text_color()
     } else {
         visuals.weak_text_color()
     };
-    let stroke = Stroke::new(1.0, color);
+    let stroke = Stroke::new((1.0 * scale).max(0.5), color);
     // A 14×14 icon: back sheet 9×9 at the top-left, front sheet 9×9 offset by
     // 4 px. The front is filled with the local background so the back outline
     // does not cut through it.
-    let back = Rect::from_min_size(rect.min + egui::vec2(0.5, 0.5), egui::vec2(9.0, 9.0));
-    let front = Rect::from_min_size(rect.min + egui::vec2(4.5, 4.5), egui::vec2(9.0, 9.0));
-    let radius = CornerRadius::same(1);
+    let sheet = egui::vec2(9.0 * scale, 9.0 * scale);
+    let back = Rect::from_min_size(rect.min + egui::vec2(0.5, 0.5) * scale, sheet);
+    let front = Rect::from_min_size(rect.min + egui::vec2(4.5, 4.5) * scale, sheet);
+    let radius = CornerRadius::same((1.0 * scale).round().max(1.0) as u8);
     let painter = ui.painter();
     painter.rect_stroke(back, radius, stroke, StrokeKind::Inside);
     painter.rect_filled(front, radius, if hovered { hover_bg } else { backdrop });

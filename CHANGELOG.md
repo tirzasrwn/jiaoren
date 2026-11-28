@@ -8,6 +8,8 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
 - Tables stay aligned when zoomed out: grid row spacing and minimum column
   widths now scale with the document zoom instead of keeping full-size gaps.
+- The table and code copy icons scale with the document zoom instead of staying
+  full size over tiny text.
 
 ## 0.7.1 — 2026-11-28
 
