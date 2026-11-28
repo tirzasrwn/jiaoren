@@ -411,11 +411,18 @@ mod tests {
         #[ignore = "needs local FiraCode Nerd Font + Noto Sans Hebrew installed"]
         fn fallbacks_cover_hebrew() {
             let defs = fallback().expect("font installed");
-            let proportional = &defs.families[&egui::FontFamily::Proportional];
-            assert!(
-                proportional.iter().any(|name| name.contains("Hebrew")),
-                "Hebrew fallback missing: {proportional:?}"
-            );
+            let families = [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name(BOLD_FAMILY.into()),
+            ];
+            for family in families {
+                let names = &defs.families[&family];
+                assert!(
+                    names.iter().any(|name| name.contains("Hebrew")),
+                    "Hebrew fallback missing from {family:?}: {names:?}"
+                );
+            }
         }
 
         #[test]
