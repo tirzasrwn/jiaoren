@@ -37,6 +37,8 @@ pub(crate) struct TableUi {
     /// its row colour with a hard-coded 2 px radius, so tables paint their own
     /// square fills from the previous frame's heights instead.
     row_heights: HashMap<(String, usize), Vec<f32>>,
+    /// Document zoom, so grid spacing and minimum widths shrink with the text.
+    zoom: f32,
 }
 
 impl TableUi {
@@ -50,12 +52,14 @@ impl TableUi {
             copied: false,
             hover: RowHover::default(),
             row_heights: HashMap::new(),
+            zoom: 1.0,
         }
     }
 
     /// Restart occurrence counters at the top of the document, once per frame.
-    pub(crate) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self, zoom: f32) {
         self.occurrences.clear();
+        self.zoom = zoom;
     }
 
     pub(crate) fn reset(&mut self, tables: HashMap<String, TableSpec>) {
@@ -93,7 +97,16 @@ impl TableUi {
         let occurrence = next_occurrence(&mut self.occurrences, id);
         let available = ui.available_width();
         let spacing = ui.spacing().item_spacing.x;
-        let widths = column_widths(&mut self.widths, ui, id, spec, ncols, available, spacing);
+        let widths = column_widths(
+            &mut self.widths,
+            ui,
+            id,
+            spec,
+            ncols,
+            available,
+            spacing,
+            80.0 * self.zoom,
+        );
         let texts = cell_texts(&mut self.cell_texts, id, spec, ncols);
         // A distinct id per occurrence so two identical tables never share state.
         let grid_id = ui.id().with(("mdtable", id, occurrence));
@@ -115,6 +128,13 @@ impl TableUi {
         // padding into real space below the grid.
         let copied = ui
             .vertical(|ui| {
+                // Grid rows never shrink below `interact_size.y` and its item
+                // spacing stays fixed; both must follow the document zoom or a
+                // zoomed-out table keeps full-size gaps and looks broken.
+                let interact_y = ui.spacing().interact_size.y;
+                let item_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().interact_size.y = interact_y * self.zoom;
+                ui.spacing_mut().item_spacing.y = item_y * self.zoom;
                 // The row colour paints the full table width behind the cells, so
                 // the header reads as one bar instead of per-cell chips; data rows
                 // alternate from the first one. The row under the pointer uses the
@@ -311,6 +331,10 @@ fn next_occurrence(occurrences: &mut HashMap<String, usize>, id: &str) -> usize 
 /// Content-proportional widths for one table, cached by id and layout so the
 /// text measurement runs only when the column width, DPI or zoom changes. The
 /// cached slice is returned by reference: no per-frame `Vec` clone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "layout key plus cache, table, width and zoom inputs"
+)]
 fn column_widths<'a>(
     widths: &'a mut HashMap<String, WidthCache>,
     ui: &egui::Ui,
@@ -319,6 +343,7 @@ fn column_widths<'a>(
     ncols: usize,
     available: f32,
     spacing: f32,
+    min_width: f32,
 ) -> &'a [f32] {
     let available_key = available.round() as i32;
     let ppp_key = (ui.ctx().pixels_per_point() * 100.0).round() as i32;
@@ -341,7 +366,7 @@ fn column_widths<'a>(
                     .min(max)
             })
             .collect();
-        let cols = table_column_widths(&desired, available, spacing, 80.0);
+        let cols = table_column_widths(&desired, available, spacing, min_width);
         let cols = cap_column_widths(&cols, max);
         widths.insert(id.to_string(), (available_key, ppp_key, font_key, cols));
     }
