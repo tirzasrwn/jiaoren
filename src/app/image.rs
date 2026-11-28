@@ -1045,6 +1045,20 @@ mod tests {
                 label.contains("Alt text for missing image"),
                 "the alt text must identify a broken image: {label}"
             );
+            // Inline images are rewritten in the document layer and painted by
+            // the library; a missing local file must fall back to its alt text
+            // there too, not just in the standalone <mdimg> error line.
+            let p = crate::doc::prepare(
+                "see ![Alt text for missing image](./jiaoren-missing-image.png)",
+                Path::new("/tmp"),
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Alt text for missing image") && !s.contains("![")),
+                "inline broken image must show alt text: {:?}",
+                p.paragraphs
+            );
         }
 
         #[test]

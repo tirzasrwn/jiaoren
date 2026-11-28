@@ -1783,12 +1783,17 @@ fn rewrite_images(rest: &str, doc_dir: &Path) -> String {
             || target.starts_with('#')
             || target.starts_with("data:")
             || target.contains("://");
+        let full = doc_dir.join(target);
         if skip {
             // Remote/data/absolute images are never fetched. Show the alt text
             // instead of an image placeholder with no label.
             out.push_str(alt);
+        } else if doc_dir.is_dir() && !full.exists() {
+            // A missing local file in a real document cannot be drawn either;
+            // the library would paint only a warning glyph. Keep the alt text.
+            out.push_str(alt);
         } else {
-            out.push_str(&format!("![{alt}]({})", file_uri(&doc_dir.join(target))));
+            out.push_str(&format!("![{alt}]({})", file_uri(&full)));
         }
         i += mid + 2 + end;
     }
@@ -3127,6 +3132,11 @@ mod tests {
                     .values()
                     .any(|s| s.contains("Footnote with multiple blocks.")),
                 "second definition text must stay visible: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.markdown.contains("Indented continuation paragraph."),
+                "the definition's continuation must not be dropped: {:?}",
                 p.markdown
             );
         }
