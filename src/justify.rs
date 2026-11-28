@@ -803,10 +803,7 @@ fn build_words(ui: &egui::Ui, runs: &[Run], face: Option<&(FontId, Color32)>) ->
                 .text_styles
                 .get(&TextStyle::Body)
                 .map_or(font.size, |b| b.size);
-            FontId::new(
-                mono_style.size * font.size / base,
-                mono_style.family.clone(),
-            )
+            FontId::new(mono_style.size * font.size / base, mono_style.family)
         }
         _ => mono_style,
     };
