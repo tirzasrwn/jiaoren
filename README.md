@@ -107,20 +107,22 @@ Mermaid diagram labels still need `FiraCode Nerd Font` installed system-wide.
 | `n` / `N` | next / previous match, wrapping |
 | `ctrl+g` | show the open file's path in the status line |
 | `?` | keyboard-shortcut overlay; `esc`, `q`, `?`, `ctrl+c` or a click closes it |
-| `esc` / `ctrl+c` | copy the selection, else cancel the prompt, else clear the search, else quit |
+| `esc` / `ctrl+c` | cancel the prompt, else copy the selection, else clear the search, else quit |
 | `q` | quit |
 
 Hovering a link shows its destination in a tooltip. `o` opens the hovered
-`http(s)`/`mailto` link with `$BROWSER`, else `xdg-open`,
-`gio open` or `sensible-browser`; other schemes stay inert. `]` and `[` step
-through the `.md`/`.markdown` files in the open document's folder, wrapping at
-both ends, and land at the top of the next file.
+`http(s)`/`mailto` link with `$BROWSER`, else `xdg-open`, `gio open`,
+`sensible-browser` or `x-www-browser`; other schemes stay inert. `]` and `[`
+step through the `.md`/`.markdown` files in the open document's folder, wrapping
+at both ends: a new file opens at the top, a revisit returns to where you left
+it.
 
 Zoom, theme and per-document reading positions are saved in one SQLite database
 at `$XDG_DATA_HOME/jiaoren/jiaoren.db` (else
 `~/.local/share/jiaoren/jiaoren.db`; without either, state is not persisted)
-whenever they change, so the next launch
-starts with the same view; `--dark` still wins over a saved light theme. Every
+shortly after they change (a burst of zoom/theme keys coalesces into one write),
+so the next launch starts with the same view; `--dark` still wins over a saved
+light theme. Every
 document's scroll position is saved on quit and when stepping with `]`/`[`, so
 switching back to a file returns to where you left it (the 32 most recent files
 are kept). An existing `state.toml` is imported once on first launch and then

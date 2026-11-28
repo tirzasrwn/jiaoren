@@ -2,6 +2,46 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- HTML entities in prose (`&amp;`, `&nbsp;`, numeric references) render as their
+  characters instead of staying literal.
+- Footnote definitions stay literal text instead of being dropped or reflowed
+  into the body.
+- Text inside block-level HTML (`<div>`, `<table>`, …) is kept and drawn instead
+  of disappearing.
+- Non-regular inputs (a FIFO, `/dev/stdin`, `<(…)` process substitution) are
+  rejected with a clear "not a regular file" error instead of being read as a
+  document.
+- One mermaid.js download per process: concurrent diagrams and windows in the
+  same process share it instead of each fetching its own copy.
+- A transient Mermaid render failure is not cached, so the next attempt or
+  launch tries again; a timed-out Chromium process tree is killed, and an
+  oversized error message is truncated instead of flooding the document.
+- `#fragment` links resolve like GitHub anchors: uppercase, spaces and
+  percent-encoded fragments (`#Getting-Started`, `#my%20heading`) reach their
+  heading, and duplicate headings answer to `-1`, `-2`, …
+- A file that cannot be read (non-UTF-8, too large, unreadable) no longer
+  replaces the open document: `]`/`[` keeps the current file and reports why the
+  target failed.
+- A failed mermaid.js download is reported as such instead of blaming Chromium,
+  and diagrams show that reason instead of each retrying the download.
+- Zoom and theme changes are written to the database once after a short pause,
+  not on every key press, and the write happens without waiting for more input.
+
+### Changed
+
+- `esc`/`ctrl+c` help and README now match the code: the search prompt is
+  cancelled before the selection is copied.
+- `]`/`[` documentation says a new file opens at the top and a revisit returns
+  to the saved position.
+- The audit suite describes Mermaid output as a static SVG (animations are not
+  run) instead of a suspended-animation SVG.
+- Diagram texture caps are defined once (8192 px side, 16 Mpx) and shared by the
+  raster and bucket code instead of two drifting copies.
+
 ## 0.7.3 — 2026-11-28
 
 ### Fixed

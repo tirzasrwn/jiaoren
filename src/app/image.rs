@@ -4,7 +4,7 @@
 //! diagram geometry for the inline size and the click-to-zoom overlay.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -912,15 +912,30 @@ fn rgba_bytes(w: u32, h: u32) -> u64 {
 /// Read and decode an image file under strict size limits. Errors name the
 /// reason only; the caller prints the path once.
 fn decode_source(path: &Path) -> Result<RgbaImage, String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("stat: {e}"))?
-        .len();
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat: {e}"))?;
+    // A FIFO or device has no trustworthy length: reject it before opening so
+    // a writer-less pipe cannot block a worker forever (audit C-01).
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    let len = meta.len();
     if len > MAX_IMAGE_FILE_BYTES {
         return Err(format!(
             "file is {len} bytes (limit {MAX_IMAGE_FILE_BYTES} bytes)"
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("read: {e}"))?;
+    let mut bytes = Vec::new();
+    // Cap the read itself: `stat` can go stale if the file grows meanwhile.
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read: {e}"))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(format!(
+            "file is {} bytes (limit {MAX_IMAGE_FILE_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("format: {e}"))?;
@@ -1120,6 +1135,53 @@ mod tests {
             std::fs::write(&path, b"not an image").unwrap();
             assert!(decode_source(&path).is_err());
             let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn regular_image_still_decodes() {
+            let path =
+                std::env::temp_dir().join(format!("jiaoren-good-image-{}.png", std::process::id()));
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+                .save(&path)
+                .unwrap();
+            let decoded = decode_source(&path).unwrap();
+            assert_eq!(decoded.dimensions(), (2, 2));
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn oversized_image_file_is_rejected() {
+            let path =
+                std::env::temp_dir().join(format!("jiaoren-big-image-{}.png", std::process::id()));
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(MAX_IMAGE_FILE_BYTES + 1).unwrap();
+            drop(file);
+            let err = decode_source(&path).unwrap_err();
+            assert!(err.contains("limit"), "{err}");
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn fifo_image_is_rejected_instead_of_blocking() {
+            let dir =
+                std::env::temp_dir().join(format!("jiaoren-image-fifo-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fifo = dir.join("pipe.png");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("mkfifo unavailable; skipping");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let err = decode_source(&fifo).unwrap_err();
+            assert!(
+                err.contains("not a regular file"),
+                "FIFO must be rejected before opening it: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

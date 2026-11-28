@@ -59,7 +59,7 @@ impl HeadingUi {
             // does not leave a blank band.
             let text = search.cached_text(id, || justify::search_text(&spec.text));
             let block = search.record(ui, text);
-            search.record_anchor(&crate::doc::slug(&spec.text), block);
+            record_heading_anchor(search, &spec.text, block);
             search.record_heading(&spec.id, block);
             let (ranges, current) = search.highlights(block);
             let highlights = justify::MatchHighlight {
@@ -88,6 +88,32 @@ impl HeadingUi {
     }
 }
 
+/// Record `text`'s GitHub-style anchor for `block`. The plain slug is used
+/// unless an earlier heading this frame claimed it; then `-1`, `-2`, … is
+/// appended, so a click on `#duplicate-1` reaches the second heading. Anchors
+/// live for one frame and headings are painted in document order, so the
+/// suffix numbering is stable.
+pub(crate) fn record_heading_anchor(search: &mut SearchUi, text: &str, block: usize) {
+    let slug = crate::doc::slug(text);
+    let anchor = unique_anchor(&slug, |candidate| search.anchor_block(candidate).is_some());
+    search.record_anchor(&anchor, block);
+}
+
+/// `slug`, or the first free `slug-N` when an earlier heading claimed it.
+fn unique_anchor(slug: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(slug) {
+        return slug.to_string();
+    }
+    let mut n = 1u32;
+    loop {
+        let candidate = format!("{slug}-{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Font size of a heading at `body` size: H1 = 1.6×, H2 1.4×, H3 1.2×,
 /// H4 1.1×, H5/H6 1.0×.
 pub(crate) fn heading_size(level: u8, body: f32) -> f32 {
@@ -103,6 +129,41 @@ pub(crate) fn heading_size(level: u8, body: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    mod anchors {
+        use super::super::{record_heading_anchor, unique_anchor};
+        use crate::app::searchui::SearchUi;
+
+        #[test]
+        fn a_free_slug_is_recorded_as_is() {
+            assert_eq!(unique_anchor("intro", |_| false), "intro");
+        }
+
+        #[test]
+        fn duplicate_headings_get_github_style_suffixes() {
+            // GitHub anchors the second copy of `## Same` as `same-1`, the
+            // third as `same-2`; a click on either must reach that heading.
+            let mut search = SearchUi::new();
+            record_heading_anchor(&mut search, "Same", 1);
+            record_heading_anchor(&mut search, "Same", 7);
+            record_heading_anchor(&mut search, "Same", 9);
+            assert_eq!(search.anchor_block("same"), Some(1));
+            assert_eq!(search.anchor_block("same-1"), Some(7));
+            assert_eq!(search.anchor_block("same-2"), Some(9));
+        }
+
+        #[test]
+        fn suffixing_skips_a_slug_that_already_ends_in_a_number() {
+            // `same-1` written as its own heading keeps its slug; the second
+            // `Same` must then take `same-2` rather than stealing it.
+            let mut search = SearchUi::new();
+            record_heading_anchor(&mut search, "Same", 1);
+            record_heading_anchor(&mut search, "Same-1", 2);
+            record_heading_anchor(&mut search, "Same", 3);
+            assert_eq!(search.anchor_block("same-1"), Some(2));
+            assert_eq!(search.anchor_block("same-2"), Some(3));
+        }
+    }
+
     mod size {
         use super::super::heading_size;
 

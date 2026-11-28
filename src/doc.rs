@@ -3,6 +3,7 @@
 //! placeholders before rendering.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::justify::{code_span_len, link_inner};
@@ -44,19 +45,44 @@ pub const MAX_DOC_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Read `path` as UTF-8 text, naming the file in every error message.
 pub fn read_doc(path: &Path) -> Result<String, DocError> {
-    // Check before reading: a huge file must never be allocated at all.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.is_file() && meta.len() > MAX_DOC_BYTES {
-            return Err(DocError::TooLarge {
-                path: path.to_path_buf(),
-                len: meta.len(),
-            });
-        }
-    }
-    let bytes = std::fs::read(path).map_err(|source| DocError::Io {
+    // Reject non-regular files before opening: a FIFO would block until a
+    // writer appears, and a device can stream without end (audit C-01).
+    let meta = std::fs::metadata(path).map_err(|source| DocError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if !meta.is_file() {
+        return Err(DocError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        });
+    }
+    // Check before reading: a huge regular file must never be allocated.
+    if meta.len() > MAX_DOC_BYTES {
+        return Err(DocError::TooLarge {
+            path: path.to_path_buf(),
+            len: meta.len(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|source| DocError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    // The cap applies to the read itself, so a file that grows after `stat`
+    // still cannot allocate without bound.
+    file.take(MAX_DOC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| DocError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_DOC_BYTES {
+        return Err(DocError::TooLarge {
+            path: path.to_path_buf(),
+            len: bytes.len() as u64,
+        });
+    }
     let mut text = String::from_utf8(bytes).map_err(|_| DocError::NotUtf8 {
         path: path.to_path_buf(),
     })?;
@@ -743,6 +769,25 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                     i += 1;
                 }
                 None => {
+                    // Footnotes are unsupported: keep a definition and its
+                    // indented continuation as literal prose so the continuation
+                    // never turns into a top-level code block (audit T-GF-011).
+                    if let Some(end) = footnote_definition_end(&lines, i) {
+                        let raw: Vec<String> = lines[i..end]
+                            .iter()
+                            .map(|l| literal_prose_line(l))
+                            .collect();
+                        let block: Vec<&str> = raw.iter().map(String::as_str).collect();
+                        let source = strip_prose_comments(&block);
+                        let source = source.trim_end_matches('\n');
+                        if !source.trim().is_empty() {
+                            let id = paragraph_id(source);
+                            paragraphs.insert(id.clone(), source.to_string());
+                            push_placeholder(&mut out, "mdpara", &id);
+                        }
+                        i = end;
+                        continue;
+                    }
                     // Raw HTML block: the line starts with `<` at ≤3 spaces of
                     // indent and is not an inline tag. Emit through to the next
                     // blank line verbatim and run no Markdown logic inside, so
@@ -753,8 +798,14 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         while j < lines.len() && !lines[j].trim().is_empty() {
                             j += 1;
                         }
-                        for l in &lines[i..j] {
-                            out.push_str(l);
+                        let raw = lines[i..j].iter().copied().collect::<String>();
+                        let text = html_block_text(&raw);
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            let source = rewrite_images(text, doc_dir);
+                            let id = paragraph_id(&source);
+                            paragraphs.insert(id.clone(), source);
+                            push_placeholder(&mut out, "mdpara", &id);
                         }
                         i = j;
                         continue;
@@ -1458,6 +1509,205 @@ fn opens_raw_html_block(line: &str) -> bool {
         .any(|tag| tag.eq_ignore_ascii_case(&name))
 }
 
+/// Element content that must never become visible text, even escaped
+/// (audit T-SC-001/007/009, T-HO-030).
+const DROPPED_HTML_TAGS: &[&str] = &[
+    "script", "style", "iframe", "object", "embed", "math", "noscript",
+];
+
+/// Block-level elements: stripping one starts a new line so adjacent
+/// paragraphs, rows and cells do not run together.
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+/// A tag found at the start of a raw HTML block, classified enough to decide
+/// whether its content is dropped.
+enum HtmlTag {
+    /// Comment, CDATA, processing instruction or declaration: no content.
+    Skip,
+    /// An opening element with a lowercase name.
+    Open(String),
+    /// A closing element with a lowercase name.
+    Close(String),
+}
+
+/// Length and kind of the HTML construct at the start of `s`, if any.
+fn html_tag_at(s: &str) -> Option<(usize, HtmlTag)> {
+    let rest = s.strip_prefix('<')?;
+    if rest.starts_with("!--") {
+        return Some((s.find("-->").map_or(s.len(), |e| e + 3), HtmlTag::Skip));
+    }
+    if rest.starts_with("![CDATA[") {
+        return Some((s.find("]]>").map_or(s.len(), |e| e + 3), HtmlTag::Skip));
+    }
+    if rest.starts_with('?') {
+        return Some((s.find("?>").map_or(s.len(), |e| e + 2), HtmlTag::Skip));
+    }
+    if rest.starts_with('!') {
+        return Some((s.find('>').map_or(s.len(), |e| e + 1), HtmlTag::Skip));
+    }
+    let closing = rest.starts_with('/');
+    let body = rest.strip_prefix('/').unwrap_or(rest);
+    if !body.chars().next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let name_len = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .count();
+    let name = body[..name_len].to_ascii_lowercase();
+    let end = s.find('>')?;
+    Some((
+        end + 1,
+        if closing {
+            HtmlTag::Close(name)
+        } else {
+            HtmlTag::Open(name)
+        },
+    ))
+}
+
+/// Markdown punctuation escaped in raw HTML text, so literal HTML prose cannot
+/// turn into emphasis, a heading, a list or a table. `&` stays raw so entity
+/// references still decode.
+fn md_literal(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '`'
+            | '*'
+            | '_'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '('
+            | ')'
+            | '#'
+            | '+'
+            | '-'
+            | '.'
+            | '!'
+            | '|'
+            | '>'
+            | '~'
+    )
+}
+
+/// Separator emitted when a tag is stripped: a line break for block-level
+/// elements, otherwise a space only between two visible non-space characters.
+fn html_tag_separator(out: &mut String, name: &str, next: Option<char>) {
+    if HTML_BLOCK_TAGS
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+    {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return;
+    }
+    if next.is_some_and(|c| !c.is_whitespace())
+        && out.chars().next_back().is_some_and(|c| !c.is_whitespace())
+    {
+        out.push(' ');
+    }
+}
+
+/// Convert one raw HTML block to escaped plain text: tags are stripped, text is
+/// kept (and Markdown-escaped), line breaks survive, and comments/CDATA/PI/
+/// DOCTYPE plus [`DROPPED_HTML_TAGS`] content are discarded.
+fn html_block_text(block: &str) -> String {
+    let mut out = String::with_capacity(block.len());
+    let mut dropped: Option<String> = None;
+    let mut i = 0;
+    while i < block.len() {
+        let rest = &block[i..];
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        if c == '<' {
+            if let Some((len, tag)) = html_tag_at(rest) {
+                let next = block[i + len..].chars().next();
+                match tag {
+                    HtmlTag::Open(name)
+                        if dropped.is_none() && DROPPED_HTML_TAGS.contains(&name.as_str()) =>
+                    {
+                        dropped = Some(name);
+                    }
+                    HtmlTag::Close(name) if dropped.as_deref() == Some(name.as_str()) => {
+                        dropped = None;
+                    }
+                    HtmlTag::Open(name) | HtmlTag::Close(name) if dropped.is_none() => {
+                        html_tag_separator(&mut out, &name, next);
+                    }
+                    _ => {}
+                }
+                i += len;
+                continue;
+            }
+            if dropped.is_none() {
+                out.push_str("\\<");
+            }
+            i += 1;
+            continue;
+        }
+        if dropped.is_some() {
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '\n' || c == '\r' {
+            out.push(c);
+        } else {
+            if md_literal(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// A table run ends (and cannot start) on such a line: fenced code, headings,
 /// blockquotes, list items, or indented code (≥4 spaces or a tab). A blank
 /// line qualifies too; it simply has no `|`, so the run stops at it anyway.
@@ -1722,6 +1972,74 @@ fn normalize_ref(id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Index just past a footnote definition starting at `start`. A definition is
+/// `[^id]: text` at ≤3 columns of indent plus every continuation line indented
+/// four or more columns (blank lines between them included). Footnotes are
+/// unsupported, so the whole block is rendered as prose; claiming it here keeps
+/// its indented fence from reaching the library as a code block.
+fn footnote_definition_end(lines: &[&str], start: usize) -> Option<usize> {
+    let line = lines.get(start)?.trim_end_matches(['\r', '\n']);
+    if indent_columns(line) > 3 {
+        return None;
+    }
+    let rest = line.trim_start().strip_prefix("[^")?;
+    let id_end = rest.find("]:")?;
+    if rest[..id_end].trim().is_empty() {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < lines.len() {
+        let l = lines[end].trim_end_matches(['\r', '\n']);
+        if l.trim().is_empty() {
+            // Blank lines belong to the definition only when an indented
+            // continuation follows.
+            let mut next = end + 1;
+            while next < lines.len() && lines[next].trim().is_empty() {
+                next += 1;
+            }
+            let indented = lines
+                .get(next)
+                .is_some_and(|n| indent_columns(n.trim_end_matches(['\r', '\n'])) >= 4);
+            if !indented {
+                break;
+            }
+            end = next;
+            continue;
+        }
+        if indent_columns(l) < 4 {
+            break;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+/// One line of a footnote definition as literal prose: drop up to four columns
+/// of continuation indent and escape fence characters, so an indented ``` or
+/// ~~~ cannot open a code block.
+fn literal_prose_line(line: &str) -> String {
+    let body = line.trim_end_matches(['\r', '\n']);
+    let had_newline = body.len() != line.len();
+    let body = match body.strip_prefix('\t') {
+        Some(rest) => rest,
+        None => {
+            let spaces = body.len() - body.trim_start_matches(' ').len();
+            &body[spaces.min(4)..]
+        }
+    };
+    let mut out = String::with_capacity(body.len() + 4);
+    for c in body.chars() {
+        if matches!(c, '`' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if had_newline {
+        out.push('\n');
+    }
+    out
 }
 
 /// Resolve reference links/images and linkify bare URLs and emails. Code spans
@@ -3428,8 +3746,128 @@ mod tests {
         fn raw_html_block_keeps_hash_line_literal() {
             let p = prepare("<div>\n# not a heading\n</div>\n", Path::new("/d"));
             assert!(p.headings.is_empty());
-            assert!(p.markdown.contains("<div>\n# not a heading\n</div>"));
-            assert!(p.paragraphs.is_empty());
+            assert!(p.paragraphs.values().any(|s| s.contains("# not a heading")));
+        }
+
+        #[test]
+        fn raw_html_block_keeps_and_escapes_its_text() {
+            let p = prepare(
+                "<div align=\"center\">\n  <strong>Centered bold in div</strong><br>\n  <em>emphasis</em> and <mark>mark</mark> and <abbr title=\"HyperText Markup Language\">HTML</abbr>\n</div>\n",
+                Path::new("/d"),
+            );
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            for needle in ["Centered bold in div", "emphasis", "mark", "HTML"] {
+                assert!(prose.contains(needle), "missing {needle:?} in {prose:?}");
+            }
+            assert!(!prose.contains("<div"), "{prose:?}");
+            assert!(!prose.contains("<strong>"), "{prose:?}");
+        }
+
+        #[test]
+        fn raw_html_details_summary_keeps_the_summary_text() {
+            let p = prepare(
+                "<details open>\n<summary><b>Open by default</b></summary>\n\nbody\n\n</details>\n",
+                Path::new("/d"),
+            );
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(prose.contains("Open by default"), "{prose:?}");
+        }
+
+        #[test]
+        fn raw_html_markdown_inside_a_div_stays_literal() {
+            let p = prepare(
+                "<div>\n**No blank line: should remain literal asterisks**\n</div>\n",
+                Path::new("/d"),
+            );
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                prose.contains("\\*\\*No blank line: should remain literal asterisks\\*\\*"),
+                "Markdown must stay escaped: {prose:?}"
+            );
+            let runs = crate::justify::parse_inline(&prose);
+            assert!(
+                runs.iter()
+                    .all(|r| matches!(r.kind, crate::justify::RunKind::Text)),
+                "no emphasis run may come back: {runs:?}"
+            );
+        }
+
+        #[test]
+        fn raw_html_adjacent_cells_and_paragraphs_stay_separated() {
+            let p = prepare(
+                "<table>\n<tr><td>H1</td><td>Cell</td></tr>\n</table>\n",
+                Path::new("/d"),
+            );
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(prose.contains("H1\nCell"), "cells ran together: {prose:?}");
+
+            let p = prepare("<p>one</p><p>two</p>\n", Path::new("/d"));
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                prose.contains("one\ntwo"),
+                "paragraphs ran together: {prose:?}"
+            );
+        }
+
+        #[test]
+        fn raw_html_block_drops_dangerous_content() {
+            for md in [
+                "<script>window.__xss_script = 1</script>\n",
+                "<style>body { background: red !important; }</style>\n",
+                "<iframe src=\"javascript:x\">iframe text</iframe>\n",
+                "<object data=\"javascript:x\">object text</object>\n",
+                "<embed src=\"javascript:x\">embed text</embed>\n",
+                "<math><mtext>math text</mtext></math>\n",
+                "<noscript>noscript text</noscript>\n",
+                "<!-- secret comment -->\n",
+                "<![CDATA[ cdata text ]]>\n",
+                "<?php echo \"processing instruction\"; ?>\n",
+                "<!DOCTYPE html>\n",
+                "<div class=\"never-closed\"\n<!-- unclosed comment? no, closed -->\n<![CDATA[ cdata block ]]>\n<?php echo \"processing instruction\"; ?>\n<!DOCTYPE html>\n",
+            ] {
+                let p = prepare(md, Path::new("/d"));
+                let prose = p.paragraphs.values().cloned().collect::<Vec<_>>().join("\n");
+                for needle in [
+                    "__xss_script",
+                    "background: red",
+                    "iframe text",
+                    "object text",
+                    "embed text",
+                    "math text",
+                    "noscript text",
+                    "secret comment",
+                    "cdata",
+                    "processing instruction",
+                    "DOCTYPE",
+                ] {
+                    assert!(!prose.contains(needle), "{md:?} leaked {needle:?}: {prose:?}");
+                }
+            }
         }
 
         #[test]
@@ -3600,10 +4038,45 @@ mod tests {
                 p.markdown
             );
             assert!(
-                p.markdown.contains("Indented continuation paragraph."),
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Indented continuation paragraph.")),
                 "the definition's continuation must not be dropped: {:?}",
                 p.markdown
             );
+        }
+
+        #[test]
+        fn footnote_definition_with_fenced_continuation_renders_as_prose() {
+            let md = "first[^1], second[^long].\n\n[^1]: Simple footnote.\n[^long]: Footnote with multiple blocks.\n\n    Indented continuation paragraph.\n\n    ```js\n    console.log(\"code in footnote\");\n    ```\n";
+            let p = prepare(md, Path::new("/d"));
+            let prose = p
+                .paragraphs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            for needle in [
+                "[^1]: Simple footnote.",
+                "[^long]: Footnote with multiple blocks.",
+                "Indented continuation paragraph.",
+                "console.log(\"code in footnote\");",
+            ] {
+                assert!(prose.contains(needle), "missing {needle:?} in {prose:?}");
+            }
+            assert!(
+                !p.markdown.contains("    ```js") && !p.markdown.contains("\n```js"),
+                "definition must not reach the library as a fence: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn cyclic_footnote_markers_stay_inert() {
+            let md = "a[^x] b[^y]\n\n[^x]: see [^y]\n[^y]: see [^x]\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.paragraphs.values().any(|s| s.contains("[^x]")));
+            assert!(p.paragraphs.values().any(|s| s.contains("[^y]")));
         }
 
         #[test]
@@ -3859,6 +4332,28 @@ mod tests {
             assert_eq!(read_doc(&path).unwrap(), "# hi\n");
             let _ = std::fs::remove_file(&path);
         }
+
+        #[test]
+        fn fifo_document_is_rejected_instead_of_blocking() {
+            let dir = std::env::temp_dir().join(format!("jiaoren-fifo-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fifo = dir.join("pipe.md");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("mkfifo unavailable; skipping");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let err = read_doc(&fifo).unwrap_err();
+            assert!(
+                err.to_string().contains("not a regular file"),
+                "FIFO must be rejected before opening it: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -3881,6 +4376,37 @@ mod audit_regressions {
         // Four spaces is an indented code block, not a link definition.
         let p = prepare("    [note]: see docs\n", Path::new("/d"));
         assert!(p.markdown.contains("[note]: see docs"), "{:?}", p.markdown);
+    }
+
+    #[test]
+    fn conformance_fixture_raw_html_and_footnotes_keep_their_text() {
+        let md = include_str!("../docs/audit/audit-01-conformance.md");
+        let p = prepare(md, Path::new("/d"));
+        let prose = p
+            .paragraphs
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "Centered bold in div",               // T-CM-090
+            "No blank line",                      // T-CM-091
+            "Open by default",                    // T-CM-092
+            "H1",                                 // T-CM-093
+            "Indented continuation paragraph.",   // T-GF-011
+            "console.log(\"code in footnote\");", // T-GF-011
+        ] {
+            assert!(prose.contains(needle), "missing {needle:?}");
+        }
+        for needle in [
+            "__xss_script", // T-SC-001
+            "__xss_iframe", // T-SC-007
+            "__xss_object",
+            "__xss_embed",
+            "background: red", // T-SC-007 <style>
+        ] {
+            assert!(!prose.contains(needle), "leaked {needle:?}");
+        }
     }
 
     #[test]

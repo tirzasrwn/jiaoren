@@ -62,8 +62,9 @@ check is visual, not a console query.
    - no `__xss*` text is ever executed as script (the probes only exist as visible text/Markdown);
    - `javascript:` and `data:` links do nothing when clicked (only `http(s)`/`mailto` links are
      clickable and copy their URL);
-   - Mermaid renders inside the suspended-animation SVG (`securityLevel: strict`, HTML labels off)
-     and a hostile diagram shows a contained error box instead of running page script.
+   - Mermaid renders inside a static SVG (animations are not run; `securityLevel: strict`,
+     HTML labels off) and a hostile diagram shows a contained error box instead of running
+     page script.
 
    The canary names (`__xss_*`, `polluted`) only identify the probe in the source; there is nowhere
    for them to run in a native viewer, so prototype-pollution checks apply to the Mermaid page, not

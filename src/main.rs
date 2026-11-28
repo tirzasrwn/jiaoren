@@ -63,7 +63,7 @@ y                copy the selection, yy copies the whole file
 n / N            next / previous match
 tab              heading index at this section: j/k move, h/l fold, enter jumps
 ?                this list (esc, q or ctrl+c closes it)
-esc / ctrl+c     copy selection, else cancel prompt, else clear search, else quit
+esc / ctrl+c     cancel prompt, else copy selection, else clear search, else quit
 q                quit";
 
 /// The text printed by `jr --help`.

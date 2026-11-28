@@ -5,6 +5,7 @@
 //! migration and then removed; nothing writes TOML any more.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::mermaid::Theme;
 use crate::store::{self, State};
@@ -12,6 +13,48 @@ use crate::store::{self, State};
 /// Zoom range the app itself enforces; a hand-edited file cannot escape it.
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 3.0;
+
+/// How long a burst of preference changes may gather before one disk write.
+/// Zoom and theme keys autorepeat and each write opens SQLite and rewrites every
+/// saved position, so the write is deferred and coalesced instead.
+pub const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Coalesces a burst of preference changes into one disk write: the first
+/// change arms the deadline and later ones fold into it. The caller writes once
+/// [`take_due`](Self::take_due) reports the window elapsed, or on exit via
+/// [`flush`](Self::flush).
+#[derive(Default)]
+pub struct SaveDebounce {
+    armed: Option<Instant>,
+}
+
+impl SaveDebounce {
+    /// Note a change at `now`; later marks keep the first deadline.
+    pub fn mark(&mut self, now: Instant) {
+        self.armed.get_or_insert(now);
+    }
+
+    /// True once the change window has elapsed. Consumes the mark, so one burst
+    /// produces exactly one write.
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.remaining(now).is_some_and(|wait| wait.is_zero());
+        if due {
+            self.armed = None;
+        }
+        due
+    }
+
+    /// Time left before a write is due, when one is pending.
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        let armed = self.armed?;
+        Some(SAVE_DELAY.saturating_sub(now.saturating_duration_since(armed)))
+    }
+
+    /// Exit path: take a pending change so it is written once.
+    pub fn flush(&mut self) -> bool {
+        self.armed.take().is_some()
+    }
+}
 
 /// What a document opens with.
 #[derive(Debug, Clone, PartialEq)]
@@ -312,5 +355,42 @@ mod tests {
             MIN_ZOOM
         );
         assert_eq!(parse("zoom = NaN\nzoom = inf\n").zoom, 1.0);
+    }
+
+    #[test]
+    fn repeated_changes_coalesce_into_one_save() {
+        use super::{SaveDebounce, SAVE_DELAY};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut save = SaveDebounce::default();
+        let mut writes = 0;
+        // Ten key presses 20 ms apart: none writes, all fold into one deadline.
+        for i in 0..10 {
+            let now = start + Duration::from_millis(i * 20);
+            save.mark(now);
+            if save.take_due(now + Duration::from_millis(20)) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 0, "no write inside the debounce window");
+        assert!(
+            save.take_due(start + SAVE_DELAY),
+            "one write once it elapses"
+        );
+        writes += 1;
+        assert!(!save.take_due(start + SAVE_DELAY + Duration::from_secs(1)));
+        assert_eq!(writes, 1, "the burst produced exactly one save");
+    }
+
+    #[test]
+    fn flush_writes_at_most_once_on_exit() {
+        use super::SaveDebounce;
+
+        let mut save = SaveDebounce::default();
+        assert!(!save.flush(), "nothing pending, nothing to write");
+        save.mark(std::time::Instant::now());
+        assert!(save.flush(), "pending change is written on exit");
+        assert!(!save.flush(), "a second exit flush writes nothing");
     }
 }
