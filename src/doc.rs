@@ -4328,9 +4328,14 @@ mod tests {
         fn document_at_the_limit_still_opens() {
             let path =
                 std::env::temp_dir().join(format!("jiaoren-at-limit-{}.md", std::process::id()));
-            std::fs::write(&path, "# hi\n").unwrap();
-            assert_eq!(read_doc(&path).unwrap(), "# hi\n");
+            // Sparse file of exactly the limit: nothing is written to disk, and
+            // the boundary (`>` vs `>=`) is what the read actually exercises.
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(MAX_DOC_BYTES).unwrap();
+            drop(file);
+            let text = read_doc(&path).unwrap();
             let _ = std::fs::remove_file(&path);
+            assert_eq!(text.len() as u64, MAX_DOC_BYTES);
         }
 
         #[test]
