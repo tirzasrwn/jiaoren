@@ -1326,7 +1326,7 @@ fn parse_list_block(lines: &[&str], start: usize) -> Option<(usize, ListSpec)> {
             // path. Any deeper even/odd indent nests, so a child aligned to an
             // ordered item's content column (`  2. ` → five spaces) stays a
             // list instead of falling through to indented code.
-            if indent < base || indent - base < 2 {
+            if indent < base || (indent > base && indent - base < 2) {
                 break;
             }
             let depth = ((indent - base) / 2).min(5) as u8;
@@ -2757,9 +2757,7 @@ mod tests {
                 p.paragraphs
             );
             assert!(
-                p.paragraphs
-                    .values()
-                    .any(|s| s.contains("`<!-- kept -->`")),
+                p.paragraphs.values().any(|s| s.contains("`<!-- kept -->`")),
                 "inline code keeps the comment: {:?}",
                 p.paragraphs
             );
@@ -2782,7 +2780,9 @@ mod tests {
                 .expect("first paragraph");
             assert_eq!(first, "T-HO-021: Bare CR line\nsecond bare CR line");
             assert!(
-                p.paragraphs.values().any(|s| s == "T-HO-022: next paragraph"),
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "T-HO-022: next paragraph"),
                 "{:?}",
                 p.paragraphs
             );
@@ -3116,7 +3116,9 @@ mod tests {
             let md = "first[^1] and second[^long].\n\n[^1]: Simple footnote.\n[^long]: Footnote with multiple blocks.\n\n    Indented continuation paragraph.\n";
             let p = prepare(md, Path::new("/d"));
             assert!(
-                p.paragraphs.values().any(|s| s.contains("Simple footnote.")),
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Simple footnote.")),
                 "definition text must stay visible: {:?}",
                 p.markdown
             );
@@ -3402,9 +3404,11 @@ mod audit_regressions {
 
     #[test]
     fn three_tildes_are_not_strikethrough() {
-        let runs = crate::justify::parse_inline(
-            "T-GF-010: ~~one tilde~~ and ~~~three tildes inline~~~ (spec: only 1 or 2 tildes).",
-        );
+        let line =
+            "T-GF-010: ~~one tilde~~ and ~~~three tildes inline~~~ (spec: only 1 or 2 tildes).";
+        let p = prepare(line, std::path::Path::new("/d"));
+        let prose = p.paragraphs.values().next().expect("paragraph");
+        let runs = crate::justify::parse_inline(prose);
         assert!(
             runs.iter()
                 .all(|run| !matches!(run.kind, crate::justify::RunKind::Strike)
@@ -3412,10 +3416,7 @@ mod audit_regressions {
             "{runs:?}"
         );
         let visible: String = runs.iter().map(|run| run.text.as_str()).collect();
-        assert!(
-            visible.contains("~~~three tildes inline~~~"),
-            "{visible:?}"
-        );
+        assert!(visible.contains("~~~three tildes inline~~~"), "{visible:?}");
     }
 
     #[test]
