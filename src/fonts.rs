@@ -43,8 +43,8 @@ pub const BOLD_FAMILY: &str = "FiraCode Bold";
 /// the CJK/Arabic precedent: bold runs reuse them, so Hebrew bold is not a
 /// separate weight.
 ///
-/// Colour/bitmap emoji fonts (CBDT/sbix) cannot go here: epaint rasterizes
-/// `glyf` outlines only. Emoji ZWJ and flag sequences therefore stay split into
+/// Colour/bitmap emoji fonts (CBDT/CBLC, sbix) cannot go here: epaint draws
+/// vector outlines (`glyf`/CFF) only, never bitmap glyph tables. Emoji ZWJ and flag sequences therefore stay split into
 /// their components; making them one glyph needs a raster-image fallback path
 /// in the renderer, not another font file.
 const FALLBACK_FILES: &[&str] = &[
