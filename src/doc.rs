@@ -289,8 +289,13 @@ fn hash_image(canon: &str) -> String {
 /// to `-`, keep letters, digits, `-` and `_`; everything else is dropped. Inline
 /// markup contributes its text (a link its label, never its destination).
 pub fn slug(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
+    let visible: String = crate::justify::parse_inline(text)
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    let visible = crate::justify::strip_html(&visible);
+    let mut out = String::with_capacity(visible.len());
+    for c in visible.chars().flat_map(char::to_lowercase) {
         match c {
             ' ' => out.push('-'),
             c if c.is_alphanumeric() || c == '-' || c == '_' => out.push(c),
@@ -581,6 +586,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
     // A bare CR is a line ending exactly like LF, so normalize the whole
     // document once before splitting lines. Later paths that re-normalize are
     // then no-ops.
+    let md = normalize_newlines(md);
     let mut out = String::with_capacity(md.len());
     let mut diagrams = HashMap::new();
     let mut tables = HashMap::new();
@@ -719,6 +725,27 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             i = j;
                             continue;
                         }
+                        // A table-shaped block our parser rejected (for example
+                        // `-:-` in the delimiter row) must not be handed to the
+                        // library, whose table parser is more lenient. Indent it
+                        // into a verbatim block so it renders as literal text.
+                        let rejected = block.len() >= 2 && {
+                            let cols = split_row(block[0]).len();
+                            cols > 0 && looks_like_delimiter_row(block[1], cols)
+                        };
+                        if rejected {
+                            if !out.is_empty() && !out.ends_with("\n\n") {
+                                out.push('\n');
+                            }
+                            for l in &block {
+                                out.push_str("    ");
+                                out.push_str(l);
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                            i = j;
+                            continue;
+                        }
                     }
                     // List block: a marker at column 0 opens it, indented
                     // markers nest, indented non-markers continue the item.
@@ -801,14 +828,14 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         }
                         // CRLF safe: each line is trimmed at its end, then joined.
                         let joined = expand_links(
-                            &clean_text(
+                            &strip_html_comments(&clean_text(
                                 &lines[i..j]
                                     .iter()
                                     .enumerate()
                                     .map(|(k, l)| paragraph_line(l, k + 1 < j - i))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
-                            ),
+                            )),
                             &refs,
                         );
                         // A paragraph that is only one local image becomes a
@@ -1299,7 +1326,7 @@ fn parse_list_block(lines: &[&str], start: usize) -> Option<(usize, ListSpec)> {
             // path. Any deeper even/odd indent nests, so a child aligned to an
             // ordered item's content column (`  2. ` → five spaces) stays a
             // list instead of falling through to indented code.
-            if indent < base || (indent - base) % 2 == 1 {
+            if indent < base || (indent > base && indent - base < 2) {
                 break;
             }
             let depth = ((indent - base) / 2).min(5) as u8;
@@ -1455,6 +1482,11 @@ fn collect_reference_definitions(
             continue;
         };
         let id = normalize_ref(&rest[..end]);
+        // `[^1]: text` is a footnote definition, not a link reference. Leaving
+        // it unclaimed keeps the text visible as prose instead of dropping it.
+        if id.starts_with('^') {
+            continue;
+        }
         let target = rest[end + 2..].trim();
         let url = image_target(target).unwrap_or("");
         if id.is_empty() || url.is_empty() {
@@ -1755,6 +1787,10 @@ fn rewrite_images(rest: &str, doc_dir: &Path) -> String {
         if skip {
             // Remote/data/absolute images are never fetched. Show the alt text
             // instead of an image placeholder with no label.
+            out.push_str(alt);
+        } else if doc_dir.is_dir() && !full.exists() {
+            // A missing local file in a real document cannot be drawn either;
+            // the library would paint only a warning glyph. Keep the alt text.
             out.push_str(alt);
         } else {
             out.push_str(&format!("![{alt}]({})", file_uri(&full)));
