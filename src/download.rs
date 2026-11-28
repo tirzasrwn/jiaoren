@@ -3,7 +3,7 @@
 //! downloaded artifact.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -74,10 +74,16 @@ fn reject_oversized(path: &Path, max_bytes: u64) -> Result<(), String> {
     ))
 }
 
+/// The curl binary; `JIAOREN_CURL` lets tests inject a local fake.
+fn curl_program() -> std::ffi::OsString {
+    std::env::var_os("JIAOREN_CURL").unwrap_or_else(|| "curl".into())
+}
+
 /// Build the `curl` invocation so the limits are unit-testable without a
-/// network request.
-fn curl_command(url: &str, dest: &Path, max_time: u64, max_bytes: u64) -> Command {
-    let mut cmd = Command::new("curl");
+/// network request. The body goes to stdout so the caller can count it while
+/// it arrives; `--max-filesize` stays as the fast, pre-transfer reject.
+fn curl_command(url: &str, max_time: u64, max_bytes: u64) -> Command {
+    let mut cmd = Command::new(curl_program());
     cmd.arg("-fL")
         .arg("--proto")
         .arg("=https")
@@ -99,16 +105,49 @@ fn curl_command(url: &str, dest: &Path, max_time: u64, max_bytes: u64) -> Comman
         .arg("--retry-delay")
         .arg("1")
         .arg("--retry-connrefused")
-        .arg("-o")
-        .arg(dest)
         .arg(url);
     cmd
 }
 
+/// Drain curl's stderr on its own thread, forwarding each new whole percentage,
+/// so the body pipe cannot deadlock on a chatty progress meter.
+fn progress_reader(
+    mut stderr: impl Read + Send + 'static,
+    tx: std::sync::mpsc::Sender<u8>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        let mut pending = String::new();
+        let mut last = 0u8;
+        loop {
+            let n = match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            while let Some(at) = pending.find(['\r', '\n']) {
+                let line = pending[..at].to_string();
+                pending.drain(..=at);
+                if let Some(pct) = parse_percent(&line) {
+                    if pct != last {
+                        last = pct;
+                        let _ = tx.send(pct);
+                    }
+                }
+            }
+        }
+        if let Some(pct) = parse_percent(&pending) {
+            if pct != last {
+                let _ = tx.send(pct);
+            }
+        }
+    })
+}
+
 /// Download `url` to `dest` with `curl`, calling `progress` on each new whole
-/// percentage. `max_bytes` caps the result; `curl` aborts early when the server
-/// declares a larger body, and the temp file is checked again before success.
-/// The caller owns cleanup of a failed partial file.
+/// percentage. The body is counted as it streams: crossing `max_bytes` kills
+/// curl and removes the partial file, so a chunked response cannot fill the
+/// disk before the check. `--max-filesize` stays as a fast pre-transfer reject.
 pub(crate) fn curl(
     url: &str,
     dest: &Path,
@@ -116,51 +155,69 @@ pub(crate) fn curl(
     max_bytes: u64,
     progress: &mut impl FnMut(u8),
 ) -> Result<(), String> {
-    let mut child = curl_command(url, dest, max_time, max_bytes)
+    let mut child = curl_command(url, max_time, max_bytes)
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn curl: {e}"))?;
-    let mut stderr = match child.stderr.take() {
-        Some(stderr) => stderr,
-        None => {
+    let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("curl pipes unavailable".to_string());
+    };
+    let (pct_tx, pct_rx) = std::sync::mpsc::channel::<u8>();
+    let progress_handle = progress_reader(stderr, pct_tx);
+    let mut file = match File::create(dest) {
+        Ok(file) => file,
+        Err(e) => {
             let _ = child.kill();
-            return Err("curl stderr unavailable".to_string());
+            let _ = child.wait();
+            let _ = progress_handle.join();
+            return Err(format!("create {}: {e}", dest.display()));
         }
     };
-    let mut chunk = [0u8; 4096];
-    let mut pending = String::new();
-    let mut last = 0u8;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut failure = None;
     loop {
-        let n = match stderr.read(&mut chunk) {
+        let n = match stdout.read(&mut chunk) {
+            Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("read curl progress: {e}"));
+                failure = Some(format!("read curl body: {e}"));
+                break;
             }
         };
-        if n == 0 {
+        total += n as u64;
+        if total > max_bytes {
+            failure = Some(format!("download exceeded {max_bytes} bytes; aborted"));
             break;
         }
-        pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
-        while let Some(at) = pending.find(['\r', '\n']) {
-            let line = pending[..at].to_string();
-            pending.drain(..=at);
-            if let Some(pct) = parse_percent(&line) {
-                if pct != last {
-                    last = pct;
-                    progress(pct);
-                }
-            }
+        if let Err(e) = file.write_all(&chunk[..n]) {
+            failure = Some(format!("write {}: {e}", dest.display()));
+            break;
         }
-    }
-    if let Some(pct) = parse_percent(&pending) {
-        if pct != last {
+        while let Ok(pct) = pct_rx.try_recv() {
             progress(pct);
         }
     }
+    while let Ok(pct) = pct_rx.try_recv() {
+        progress(pct);
+    }
+    drop(file);
+    if let Some(msg) = failure {
+        // Stop curl first: its stderr may still be open, so joining before the
+        // kill could block on an endless body.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = progress_handle.join();
+        let _ = std::fs::remove_file(dest);
+        return Err(msg);
+    }
+    let _ = progress_handle.join();
     let status = child.wait().map_err(|e| format!("wait curl: {e}"))?;
     if !status.success() {
+        let _ = std::fs::remove_file(dest);
         let cap = if status.code() == Some(63) {
             format!(" (exceeds {max_bytes} bytes)")
         } else {
@@ -355,8 +412,57 @@ impl Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{curl_command, parse_percent, reject_oversized, sha256_hex, verify_sha256};
+    use super::{curl, curl_command, parse_percent, reject_oversized, sha256_hex, verify_sha256};
     use std::path::Path;
+    use std::sync::Mutex;
+
+    /// Serializes `JIAOREN_CURL` overrides between the streaming tests.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVar(&'static str, Option<std::ffi::OsString>);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let saved = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self(name, saved)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// Fake curl that ignores args and streams `chunks` blocks of 100 bytes.
+    fn fake_curl(dir: &Path, chunks: u32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-curl");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt {chunks} ]; do printf '0123456789%.0s' 1 2 3 4 5 6 7 8 9 10; i=$((i+1)); done\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("jiaoren-curl-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {
@@ -399,7 +505,7 @@ mod tests {
 
     #[test]
     fn curl_command_sets_the_size_and_stall_caps() {
-        let cmd = curl_command("https://example.com/a", Path::new("/tmp/a"), 60, 1234);
+        let cmd = curl_command("https://example.com/a", 60, 1234);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -416,6 +522,35 @@ mod tests {
                 "missing {pair:?} in {args:?}"
             );
         }
+        assert!(
+            !args.iter().any(|a| a == "-o"),
+            "the body must be streamed, not written by curl: {args:?}"
+        );
+    }
+
+    #[test]
+    fn curl_aborts_a_stream_larger_than_the_cap() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("over-cap");
+        let fake = fake_curl(&dir, 50); // 5000 bytes, cap is 1000
+        let _env = EnvVar::set("JIAOREN_CURL", &fake);
+        let dest = dir.join("body.tmp");
+        let err = curl("https://example.com/x", &dest, 5, 1000, &mut |_| {}).unwrap_err();
+        assert!(err.contains("1000"), "{err}");
+        assert!(!dest.exists(), "an aborted body must leave nothing behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_streams_a_body_under_the_cap_to_disk() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("under-cap");
+        let fake = fake_curl(&dir, 5); // 500 bytes, cap is 1000
+        let _env = EnvVar::set("JIAOREN_CURL", &fake);
+        let dest = dir.join("body.tmp");
+        curl("https://example.com/x", &dest, 5, 1000, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap().len(), 500);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

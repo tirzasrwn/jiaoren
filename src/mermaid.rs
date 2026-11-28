@@ -131,7 +131,7 @@ fn read_cached_err(path: &Path) -> Option<String> {
 /// Whether a failed render is deterministic enough to cache. A spawn failure or
 /// a plain non-zero Chromium exit may be transient, so it must be retried.
 fn is_deterministic_render_error(msg: &str) -> bool {
-    msg.contains("Parse error") || msg.contains("Lexical error")
+    msg.contains("Parse error") || msg.contains("Lexical error") || msg.contains("no <svg>")
 }
 
 /// Whether `modified` is older than `grace` relative to `now`.
@@ -253,9 +253,14 @@ fn prune_cache(dir: &Path) {
     };
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        // `file_type` is the link itself: a symlinked `chromium` entry must not
+        // be traversed, or a prune deletes outside the cache.
+        if file_type.is_dir() {
             if name == "chromium" {
                 prune_chromium_versions(&path, now);
             }
@@ -278,9 +283,18 @@ fn prune_chromium_versions(dir: &Path, now: std::time::SystemTime) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let old_version = entry.file_name().to_string_lossy() != MANAGED_VERSION;
-        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
-        if old_version && entry.path().is_dir() && older_than(modified, now, CHROMIUM_GRACE) {
+        // `file_type` (not `path.is_dir`) so a symlinked version dir is never
+        // followed or removed through.
+        let modified = if file_type.is_dir() {
+            entry.metadata().ok().and_then(|m| m.modified().ok())
+        } else {
+            None
+        };
+        if old_version && file_type.is_dir() && older_than(modified, now, CHROMIUM_GRACE) {
             let path = entry.path();
             if fs::remove_dir_all(&path).is_ok() {
                 store::forget_artifact(&path);
@@ -458,6 +472,11 @@ impl Renderer {
 
     /// Cached outcome for `id` in `theme`; `None` when nothing is cached yet.
     pub fn cached(&self, id: &str, theme: Theme) -> Option<Result<PathBuf, String>> {
+        // Same fail-closed rule as `render`: never show an SVG or cached error
+        // read from a cache root that is not a real private directory.
+        if ensure_private_dir(&self.cache_dir).is_err() {
+            return None;
+        }
         let svg = self.svg_path(id, theme);
         if svg.exists() {
             return Some(Ok(svg));
@@ -528,8 +547,11 @@ impl Renderer {
         let svg_text = match slice_svg(&stdout) {
             Some(s) => s,
             None => {
+                // The browser exited successfully, so a missing <svg> is
+                // deterministic for this source; cache it to avoid re-spawning.
+                // Timeouts and non-zero exits returned above and stay uncached.
                 let err = RenderError::NoSvg;
-                self.write_deterministic_err(id, theme, &err.to_string());
+                self.write_err(id, theme, &err.to_string());
                 return Err(err);
             }
         };
@@ -1485,6 +1507,35 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
 
+        // Issue 5: a symlinked `chromium` entry is never traversed by a prune.
+        #[test]
+        fn prune_never_recurses_through_a_symlinked_chromium_dir() {
+            let base = temp_dir("prune-link-chromium");
+            let cache = base.join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            let outside = base.join("outside");
+            let old = outside.join("1.0.0");
+            fs::create_dir_all(&old).unwrap();
+            fs::write(old.join("keep"), b"keep").unwrap();
+            let old_time =
+                std::time::SystemTime::now() - CHROMIUM_GRACE - std::time::Duration::from_secs(60);
+            fs::File::open(&old)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(old_time))
+                .unwrap();
+            symlink(&outside, cache.join("chromium")).unwrap();
+            prune_cache(&cache);
+            assert!(
+                old.join("keep").exists(),
+                "a prune must not delete outside the cache"
+            );
+            assert!(fs::symlink_metadata(cache.join("chromium"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let _ = fs::remove_dir_all(&base);
+        }
+
         #[test]
         fn age_must_pass_before_pruning_can_touch_a_file() {
             let now = std::time::SystemTime::now();
@@ -1922,6 +1973,30 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
         }
 
+        // C-03 follow-up: `cached()` is as fail-closed as `render()`.
+        #[test]
+        fn cached_refuses_a_symlinked_cache_root() {
+            let base = temp_dir("cached-link-cache");
+            let target = base.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let link = base.join("cache");
+            symlink(&target, &link).unwrap();
+            let r = Renderer {
+                chromium: None,
+                mermaid_js: link.join("mermaid.min.js"),
+                cache_dir: link,
+            };
+            fs::write(r.svg_path("k", Theme::Light), b"<svg/>").unwrap();
+            fs::write(r.err_path("k", Theme::Dark), b"Parse error: x").unwrap();
+            assert!(r.cached("k", Theme::Light).is_none());
+            assert!(r.cached("k", Theme::Dark).is_none());
+            // Nothing was deleted through the link.
+            assert!(target
+                .join(r.svg_path("k", Theme::Light).file_name().unwrap())
+                .exists());
+            let _ = fs::remove_dir_all(&base);
+        }
+
         // C-03: a cached mermaid.js is only reused when its hash matches.
         #[test]
         fn cached_mermaid_js_is_verified_against_its_hash() {
@@ -2031,6 +2106,7 @@ mod tests {
                 "Parse error on line 2: A --> B"
             ));
             assert!(is_deterministic_render_error("Lexical error on line 1"));
+            assert!(is_deterministic_render_error("no <svg> in chromium output"));
             assert!(!is_deterministic_render_error(
                 "chromium exited signal: 9: boom"
             ));
@@ -2061,6 +2137,27 @@ mod tests {
             fs::write(&err, "chromium exited signal: 9: boom").unwrap();
             assert!(r.cached("k", Theme::Light).is_none());
             assert!(!err.exists(), "a transient cached error must not stick");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // Issue 8: a clean exit without <svg> is deterministic, so cache it;
+        // the non-zero case above stays uncached.
+        #[test]
+        fn no_svg_after_a_clean_exit_is_cached() {
+            let d = temp_dir("render-no-svg");
+            let bin = d.join("chrome");
+            executable(&bin, "#!/bin/sh\nprintf 'no diagram here'\nexit 0\n");
+            let mut r = test_renderer(&d);
+            r.chromium = Some(bin);
+            fs::write(&r.mermaid_js, b"// js").unwrap();
+            assert!(r.render("k", "graph TD; A-->B;", Theme::Light).is_err());
+            let cached = fs::read_to_string(r.err_path("k", Theme::Light)).unwrap();
+            assert!(cached.contains("no <svg>"), "{cached}");
+            // A second render reads the cache instead of spawning again.
+            assert!(matches!(
+                r.cached("k", Theme::Light),
+                Some(Err(msg)) if msg.contains("no <svg>")
+            ));
             let _ = fs::remove_dir_all(&d);
         }
 
