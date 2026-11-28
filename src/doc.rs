@@ -880,8 +880,11 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             .iter()
                             .any(|it| it.text.contains("![") || has_raw_html(&it.text));
                         if fallback {
+                            // Fenced code already broke the block in
+                            // `parse_list_block`, so every line here is prose and
+                            // keeps its comments stripped like the mdlist path.
                             for l in &lines[i..j] {
-                                out.push_str(&rewrite_images(l, doc_dir));
+                                out.push_str(&rewrite_images(&strip_html_comments(l), doc_dir));
                             }
                         } else {
                             let id = list_id(&spec);
@@ -3206,6 +3209,18 @@ mod tests {
                 "every raw prose path must strip comments: {:?}",
                 p.markdown
             );
+            assert!(p.markdown.contains("Use a | b syntax"), "{:?}", p.markdown);
+            assert!(p.markdown.contains("outro"), "{:?}", p.markdown);
+        }
+
+        #[test]
+        fn html_comments_are_stripped_from_list_fallbacks() {
+            let md = "- see ![a](./pics/x.png) <!-- hidden -->\n\n\
+                      - use <span>x</span> <!-- hidden -->\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(!p.markdown.contains("<!--"), "{:?}", p.markdown);
+            assert!(p.markdown.contains("see "), "{:?}", p.markdown);
+            assert!(p.markdown.contains("<span>x</span>"), "{:?}", p.markdown);
         }
 
         #[test]
