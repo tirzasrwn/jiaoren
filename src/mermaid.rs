@@ -1561,6 +1561,11 @@ mod tests {
                 "{out:?}"
             );
             assert!(!out.contains("\"Service A"), "{out:?}");
+            let actor = "sequenceDiagram\n    actor U as \"User <b>\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(actor),
+                "sequenceDiagram\n    actor U as User <b>\n"
+            );
             // A quoted alias outside a sequence diagram is not ours to rewrite.
             let flow = "graph TD;\n    participant A as \"X\"\n";
             assert_eq!(strip_quoted_sequence_aliases(flow), flow);
