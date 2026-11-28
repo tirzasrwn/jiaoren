@@ -31,7 +31,7 @@ const MAX_MERMAID_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CHROMIUM_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Cache-key version: bump when the render page or mermaid version changes.
-pub const RENDER_VERSION: &str = "6-mermaid12.3.0-htmlLabelsOff-2x-strict-svg-catppuccin-firacode";
+pub const RENDER_VERSION: &str = "7-mermaid12.3.0-htmlLabelsOff-2x-strict-svg-catppuccin-firacode";
 
 /// Colour theme used for the window and diagram renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +377,8 @@ impl Renderer {
             theme.as_str(),
             std::process::id()
         ));
-        let page = build_html(&self.mermaid_js, source, theme);
+        let source = strip_quoted_sequence_aliases(source);
+        let page = build_html(&self.mermaid_js, &source, theme);
         fs::write(&html, &page).map_err(|e| RenderError::HtmlWrite(e.to_string()))?;
 
         let out = self.run_chromium(&chromium, &html);
@@ -888,6 +889,65 @@ mermaid.render(\"d\", document.getElementById(\"src\").textContent)\n\
         vars = crate::theme::mermaid_variables(theme),
         family = crate::fonts::FAMILY
     )
+}
+
+/// Mermaid 12.3 keeps the double quotes around a sequence participant alias in
+/// the rendered SVG, so drop them before rendering. Only a whole alias that is
+/// wrapped in quotes is rewritten; the inner text and every other line stay
+/// byte-for-byte unchanged.
+fn strip_quoted_sequence_aliases(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_sequence = false;
+    for line in source.split_inclusive('\n') {
+        if !in_sequence {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("%%") {
+                if let Some(rest) = trimmed.strip_prefix("sequenceDiagram") {
+                    in_sequence = rest.is_empty() || rest.starts_with(char::is_whitespace);
+                }
+            }
+            out.push_str(line);
+            continue;
+        }
+        match strip_quoted_alias_line(line) {
+            Some(rewritten) => out.push_str(&rewritten),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+fn strip_quoted_alias_line(line: &str) -> Option<String> {
+    let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    };
+    let indent_len = body.len() - body.trim_start().len();
+    let indent = &body[..indent_len];
+    let rest = &body[indent_len..];
+    let core = rest.trim_end();
+    let trailing = &rest[core.len()..];
+    let stmt = core.strip_prefix("create ").unwrap_or(core);
+    let after_keyword = stmt
+        .strip_prefix("participant ")
+        .or_else(|| stmt.strip_prefix("actor "))?;
+    // rsplit: the first " as " can sit inside a quoted participant id
+    // (`create participant "A as B" as "C"`), the last one is the alias separator.
+    let (_, alias) = after_keyword.rsplit_once(" as ")?;
+    // Keep the quotes when stripping them would be ambiguous or corrupt the
+    // label: an empty alias, edge whitespace, a nested quote, or Mermaid
+    // syntax (` as `, `#`, `;`).
+    let inner = alias
+        .strip_prefix('"')
+        .and_then(|a| a.strip_suffix('"'))
+        .filter(|inner| !inner.is_empty() && inner.trim() == *inner)
+        .filter(|inner| !inner.contains(['"', '#', ';']))
+        .filter(|inner| !inner.contains(" as "))?;
+    let cut = core.len() - alias.len();
+    Some(format!("{indent}{}{inner}{trailing}{ending}", &core[..cut]))
 }
 
 fn slice_svg(stdout: &str) -> Option<&str> {
@@ -1490,6 +1550,69 @@ mod tests {
             assert!(html.contains(crate::theme::mermaid_variables(Theme::Dark)));
             assert!(html.contains("themeVariables:{"));
             assert!(!html.contains("theme:\"dark\""));
+        }
+
+        #[test]
+        fn quoted_participant_alias_loses_its_quotes() {
+            let src = "sequenceDiagram\n    participant A as \"Service A (v2.1)\"\n    create participant B as Temporary<br/>Worker\n    A->>B: spawn\n";
+            let out = strip_quoted_sequence_aliases(src);
+            assert!(
+                out.contains("participant A as Service A (v2.1)\n"),
+                "{out:?}"
+            );
+            assert!(
+                out.contains("create participant B as Temporary<br/>Worker\n"),
+                "{out:?}"
+            );
+            assert!(!out.contains("\"Service A"), "{out:?}");
+            let actor = "sequenceDiagram\n    actor U as \"User <b>\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(actor),
+                "sequenceDiagram\n    actor U as User <b>\n"
+            );
+            // A quoted alias outside a sequence diagram is not ours to rewrite.
+            let flow = "graph TD;\n    participant A as \"X\"\n";
+            assert_eq!(strip_quoted_sequence_aliases(flow), flow);
+        }
+
+        #[test]
+        fn quoted_alias_that_would_be_ambiguous_keeps_its_quotes() {
+            for line in [
+                "participant A as \"A \\\" as \\\" B\"",
+                "participant A as \"note #1\"",
+                "participant A as \"a;b\"",
+                "participant A as \" padded \"",
+                "participant A as \"\"",
+            ] {
+                let src = format!("sequenceDiagram\n    {line}\n");
+                assert_eq!(strip_quoted_sequence_aliases(&src), src, "{line}");
+            }
+        }
+
+        #[test]
+        fn quoted_alias_stripping_handles_crlf_comments_and_quoted_ids() {
+            let crlf = "sequenceDiagram\r\n    participant A as \"Service A\"\r\n    A->>B: hi\r\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(crlf),
+                "sequenceDiagram\r\n    participant A as Service A\r\n    A->>B: hi\r\n"
+            );
+            let commented = "%% diagram note\nsequenceDiagram\n    %% participant B as \"Keep\"\n    participant A as \"Service A\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(commented),
+                "%% diagram note\nsequenceDiagram\n    %% participant B as \"Keep\"\n    participant A as Service A\n"
+            );
+            let create = "sequenceDiagram\n    create participant \"X\" as \"Y\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(create),
+                "sequenceDiagram\n    create participant \"X\" as Y\n"
+            );
+            // The quoted participant id itself contains " as ": the alias is the
+            // tail after the LAST separator, so it still loses its quotes.
+            let quoted_id = "sequenceDiagram\n    participant \"A as B\" as \"C\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(quoted_id),
+                "sequenceDiagram\n    participant \"A as B\" as C\n"
+            );
         }
 
         #[test]
