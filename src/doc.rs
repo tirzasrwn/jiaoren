@@ -655,31 +655,41 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         i = block_end;
                         continue;
                     }
-                    if let Some((block_end, table_start, table_end, mut spec)) =
-                        quote_table_split(&lines, i)
-                    {
-                        for c in &mut spec.header {
-                            *c = rewrite_images(&expand_links(&clean_text(c), &refs), doc_dir);
-                        }
-                        for row in &mut spec.rows {
-                            for c in row {
-                                *c = rewrite_images(&expand_links(&clean_text(c), &refs), doc_dir);
-                            }
-                        }
-                        let id = table_id(&spec);
-                        tables.insert(id.clone(), spec);
+                    if let Some((block_end, run)) = quote_table_run(&lines, i) {
+                        let (run_start, run_end) = run.range();
                         // Quote text before the table stays a quote; the table
                         // renders at top level because the library's quote
                         // layout clips the reading-column width.
-                        if table_start > i {
-                            push_verbatim_block(&mut out, &lines[i..table_start]);
+                        if run_start > i {
+                            push_verbatim_block(&mut out, &lines[i..run_start]);
                         }
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            out.push('\n');
+                        match run {
+                            QuoteRun::Table { mut spec, .. } => {
+                                for c in &mut spec.header {
+                                    *c = table_cell(c, &refs, doc_dir);
+                                }
+                                for row in &mut spec.rows {
+                                    for c in row {
+                                        *c = table_cell(c, &refs, doc_dir);
+                                    }
+                                }
+                                let id = table_id(&spec);
+                                tables.insert(id.clone(), spec);
+                                if !out.is_empty() && !out.ends_with("\n\n") {
+                                    out.push('\n');
+                                }
+                                out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
+                            }
+                            // The same rejected-table rule as the top-level path:
+                            // a quote table with an invalid delimiter row must not
+                            // reach the library's lenient table parser. Emit the
+                            // rows as an indented verbatim block.
+                            QuoteRun::Rejected { body, .. } => {
+                                push_indented_block(&mut out, &body);
+                            }
                         }
-                        out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
-                        if table_end < block_end {
-                            push_verbatim_block(&mut out, &lines[table_end..block_end]);
+                        if run_end < block_end {
+                            push_verbatim_block(&mut out, &lines[run_end..block_end]);
                         }
                         i = block_end;
                         continue;
@@ -702,14 +712,11 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             // Cells are ordinary Markdown: give them the same
                             // relative-image rewrite every other line gets.
                             for c in &mut spec.header {
-                                *c = rewrite_images(&expand_links(&clean_text(c), &refs), doc_dir);
+                                *c = table_cell(c, &refs, doc_dir);
                             }
                             for row in &mut spec.rows {
                                 for c in row {
-                                    *c = rewrite_images(
-                                        &expand_links(&clean_text(c), &refs),
-                                        doc_dir,
-                                    );
+                                    *c = table_cell(c, &refs, doc_dir);
                                 }
                             }
                             let id = table_id(&spec);
@@ -729,20 +736,9 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         // `-:-` in the delimiter row) must not be handed to the
                         // library, whose table parser is more lenient. Indent it
                         // into a verbatim block so it renders as literal text.
-                        let rejected = block.len() >= 2 && {
-                            let cols = split_row(block[0]).len();
-                            cols > 0 && looks_like_delimiter_row(block[1], cols)
-                        };
+                        let rejected = rejected_table_shape(&block);
                         if rejected {
-                            if !out.is_empty() && !out.ends_with("\n\n") {
-                                out.push('\n');
-                            }
-                            for l in &block {
-                                out.push_str("    ");
-                                out.push_str(l);
-                                out.push('\n');
-                            }
-                            out.push('\n');
+                            push_indented_block(&mut out, &block);
                             i = j;
                             continue;
                         }
@@ -796,13 +792,13 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         if let Some(end) = setext_end {
                             let level = setext_level(lines[end - 1]).unwrap_or(1);
                             let text = expand_links(
-                                &clean_text(&normalize_newlines(
+                                &strip_html_comments(&clean_text(&normalize_newlines(
                                     &lines[i..end - 1]
                                         .iter()
                                         .map(|l| l.trim())
                                         .collect::<Vec<_>>()
                                         .join(" "),
-                                )),
+                                ))),
                                 &refs,
                             );
                             let id = heading_id(level, &text, heading_seq);
@@ -877,8 +873,10 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             let Some((depth, rest)) = quote_parts(lines[end]) else {
                                 break;
                             };
-                            spec.lines
-                                .push((depth, expand_links(&clean_text(&rest), &refs)));
+                            spec.lines.push((
+                                depth,
+                                expand_links(&strip_html_comments(&clean_text(&rest)), &refs),
+                            ));
                             end += 1;
                         }
                         let mut lazy_end = end;
@@ -894,7 +892,10 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                                 if !last.1.is_empty() {
                                     last.1.push(' ');
                                 }
-                                last.1.push_str(&expand_links(&clean_text(l.trim()), &refs));
+                                last.1.push_str(&expand_links(
+                                    &strip_html_comments(&clean_text(l.trim())),
+                                    &refs,
+                                ));
                             }
                             lazy_end += 1;
                         }
@@ -917,7 +918,10 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         }
                     }
                     if let Some((level, text)) = atx_heading(line) {
-                        let text = expand_links(&clean_text(&normalize_newlines(text)), &refs);
+                        let text = expand_links(
+                            &strip_html_comments(&clean_text(&normalize_newlines(text))),
+                            &refs,
+                        );
                         let id = heading_id(level, &text, heading_seq);
                         heading_seq += 1;
                         toc.push(TocEntry {
@@ -1005,6 +1009,21 @@ fn push_verbatim_block(out: &mut String, lines: &[&str]) {
     }
 }
 
+/// Emit lines as a 4-space indented verbatim block: the library cannot parse a
+/// table or other block structure inside indented code. The leading blank line
+/// keeps the block from merging into whatever came before it.
+fn push_indented_block(out: &mut String, lines: &[&str]) {
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    for line in lines {
+        out.push_str("    ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+}
+
 /// A blockquote that is exactly one mermaid fence. Returns the block end and
 /// the diagram source; mixed quote content stays on the library path.
 fn quote_mermaid_block(lines: &[&str], start: usize) -> Option<(usize, String)> {
@@ -1053,12 +1072,41 @@ fn strip_quote(line: &str) -> Option<&str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end())
 }
 
-/// Find the first table inside the blockquote starting at `start`. Returns the
-/// block end, the table's line range within it, and the parsed spec. Quote text
-/// before and after the table is kept by the caller. Extracting the table is
-/// what stops egui_commonmark's leaked table flag from swallowing the rest of
-/// the document (audit T-CM-061).
-fn quote_table_split(lines: &[&str], start: usize) -> Option<(usize, usize, usize, TableSpec)> {
+/// The table-shaped run found inside a blockquote: a table the app can render
+/// itself, or one it rejected so the caller must keep it away from the
+/// library's lenient parser.
+enum QuoteRun<'a> {
+    Table {
+        run_start: usize,
+        run_end: usize,
+        spec: TableSpec,
+    },
+    Rejected {
+        run_start: usize,
+        run_end: usize,
+        body: Vec<&'a str>,
+    },
+}
+
+impl QuoteRun<'_> {
+    /// The run's line range within the quote block.
+    fn range(&self) -> (usize, usize) {
+        match self {
+            QuoteRun::Table {
+                run_start, run_end, ..
+            }
+            | QuoteRun::Rejected {
+                run_start, run_end, ..
+            } => (*run_start, *run_end),
+        }
+    }
+}
+
+/// Find the first table-shaped run inside the blockquote starting at `start`.
+/// A valid table wins; otherwise a run with a rejected delimiter row is
+/// returned so the caller can emit it verbatim instead of handing it to the
+/// lenient library (audit T-CM-061, T-HO-031).
+fn quote_table_run<'a>(lines: &[&'a str], start: usize) -> Option<(usize, QuoteRun<'a>)> {
     let mut block_end = start;
     while block_end < lines.len() && strip_quote(lines[block_end]).is_some() {
         block_end += 1;
@@ -1066,6 +1114,7 @@ fn quote_table_split(lines: &[&str], start: usize) -> Option<(usize, usize, usiz
     if block_end == start {
         return None;
     }
+    let mut rejected: Option<QuoteRun<'a>> = None;
     let mut line = start;
     while line < block_end {
         let Some(cell) = strip_quote(lines[line]) else {
@@ -1088,11 +1137,45 @@ fn quote_table_split(lines: &[&str], start: usize) -> Option<(usize, usize, usiz
             run_end += 1;
         }
         if let Some(spec) = parse_table_block(&body) {
-            return Some((block_end, line, run_end, spec));
+            return Some((
+                block_end,
+                QuoteRun::Table {
+                    run_start: line,
+                    run_end,
+                    spec,
+                },
+            ));
+        }
+        if rejected.is_none() && rejected_table_shape(&body) {
+            rejected = Some(QuoteRun::Rejected {
+                run_start: line,
+                run_end,
+                body,
+            });
         }
         line += 1;
     }
-    None
+    rejected.map(|run| (block_end, run))
+}
+
+/// True when a rejected block still has the shape of a GFM table: at least a
+/// header and a delimiter row with the same cell count whose cells hold only
+/// `-` and `:`. Empty cells count — an empty delimiter cell is invalid but the
+/// library may still accept it.
+fn rejected_table_shape(body: &[&str]) -> bool {
+    body.len() >= 2 && {
+        let cols = split_row(body[0]).len();
+        cols > 0 && looks_like_delimiter_row(body[1], cols)
+    }
+}
+
+/// Run a table cell through the same prose pipeline as a paragraph: strip
+/// controls and HTML comments, resolve references, rewrite local images.
+fn table_cell(c: &str, refs: &HashMap<String, String>, doc_dir: &Path) -> String {
+    rewrite_images(
+        &expand_links(&strip_html_comments(&clean_text(c)), refs),
+        doc_dir,
+    )
 }
 
 pub fn parse_table_block(lines: &[&str]) -> Option<TableSpec> {
@@ -1161,14 +1244,15 @@ fn split_row(line: &str) -> Vec<String> {
 }
 
 /// Whether `line` has the shape of a GFM delimiter row (only `-` and `:`
-/// cells) with `cols` cells, even if a cell is invalid like `-:-`. Used to stop
-/// the library from accepting a table we rejected.
+/// cells, empty cells included) with `cols` cells, even if a cell is invalid
+/// like `-:-` or empty. Used to stop the library from accepting a table we
+/// rejected.
 fn looks_like_delimiter_row(line: &str, cols: usize) -> bool {
     let cells = split_row(line);
     cells.len() == cols
         && cells
             .iter()
-            .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
+            .all(|c| c.chars().all(|ch| ch == '-' || ch == ':'))
 }
 
 fn is_delim_cell(c: &str) -> bool {
@@ -1369,7 +1453,7 @@ fn parse_list_block(lines: &[&str], start: usize) -> Option<(usize, ListSpec)> {
     }
     items.push(cur);
     for item in &mut items {
-        item.text = clean_text(&item.text);
+        item.text = strip_html_comments(&clean_text(&item.text));
     }
     Some((j, ListSpec { items }))
 }
@@ -1955,6 +2039,77 @@ mod tests {
             assert!(!p.markdown.contains('\u{0}'));
             assert!(!p.markdown.contains('\u{2028}'));
         }
+
+        #[test]
+        fn html_comments_are_stripped_from_every_prose_container() {
+            let md = "# Head <!-- h --> line\n\n\
+                      - item <!-- l --> text\n\n\
+                      | a <!-- t --> | b |\n\
+                      | --- | --- |\n\
+                      | 1 <!-- c --> | 2 |\n\n\
+                      > quote <!-- q --> text\n\n\
+                      ```html\n<!-- fenced -->\n```\n";
+            let p = prepare(md, std::path::Path::new("/d"));
+            let heading = p.headings.values().next().expect("heading");
+            assert!(
+                !heading.text.contains("<!--") && heading.text.contains("Head  line"),
+                "heading keeps its comment: {:?}",
+                heading.text
+            );
+            let item = &p.lists.values().next().expect("list").items[0];
+            assert!(
+                !item.text.contains("<!--") && item.text == "item  text",
+                "list item keeps its comment: {:?}",
+                item.text
+            );
+            let cell = &p.tables.values().next().expect("table").header[0];
+            assert!(
+                !cell.contains("<!--") && cell.trim() == "a",
+                "table cell keeps its comment: {cell:?}"
+            );
+            let quote = &p.quotes.values().next().expect("quote").lines[0].1;
+            assert!(
+                !quote.contains("<!--") && quote.contains("quote  text"),
+                "blockquote keeps its comment: {quote:?}"
+            );
+            assert!(
+                p.code.values().any(|c| c.text.contains("<!-- fenced -->")),
+                "fenced code must keep the comment: {:?}",
+                p.code
+            );
+        }
+
+        #[test]
+        fn html_comments_strip_around_multibyte_text() {
+            let p = prepare(
+                "# 日本語 <!-- 注釈 --> 見出し\n\n- 項目 <!-- コメント --> 続き\n",
+                std::path::Path::new("/d"),
+            );
+            let heading = p.headings.values().next().expect("heading");
+            assert_eq!(heading.text, "日本語  見出し");
+            let item = &p.lists.values().next().expect("list").items[0];
+            assert_eq!(item.text, "項目  続き");
+        }
+
+        #[test]
+        fn unclosed_html_comment_stays_literal() {
+            let p = prepare(
+                "before <!-- never closed\n\nafter\n",
+                std::path::Path::new("/d"),
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("before <!-- never closed")),
+                "an unclosed comment must not be swallowed: {:?}",
+                p.paragraphs
+            );
+            assert!(
+                p.paragraphs.values().any(|s| s == "after"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
     }
 
     mod fences {
@@ -2226,6 +2381,67 @@ mod tests {
                     .lines()
                     .any(|l| l.starts_with("    | :-: | -:- |")),
                 "a rejected table must not reach the library unescaped: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn malformed_table_inside_a_blockquote_is_not_a_table() {
+            let md = "> intro\n> | a | b |\n> | :-: | -:- |\n> | 1 | 2 |\n\nafter\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.tables.is_empty(), "{:?}", p.tables);
+            assert!(
+                !p.markdown.lines().any(|l| {
+                    let l = l.trim_start();
+                    l.starts_with('>') && l.contains("| :-: | -:- |")
+                }),
+                "a rejected quote table must not reach the library as a quote: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.markdown
+                    .lines()
+                    .any(|l| l.starts_with("    | :-: | -:- |")),
+                "a rejected quote table must become verbatim text: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.markdown.contains("> intro\n\n    | a | b |"),
+                "the verbatim block needs its own block after the quote text: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.markdown.contains("<mdpara"),
+                "content after the quote must survive: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn empty_delimiter_cell_is_not_a_table() {
+            let md = "| a | b |\n| --- |  |\n| 1 | 2 |\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.tables.is_empty(), "{:?}", p.tables);
+            assert!(
+                p.markdown.lines().any(|l| l.starts_with("    | --- |  |")),
+                "the empty delimiter cell must not reach the library: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn rejected_table_after_a_blank_line_keeps_its_own_block() {
+            let md = "intro\n\n| a | b |\n| :-: | -:- |\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.tables.is_empty(), "{:?}", p.tables);
+            let lines: Vec<&str> = p.markdown.lines().collect();
+            let k = lines
+                .iter()
+                .position(|l| l.starts_with("    | a | b |"))
+                .unwrap_or_else(|| panic!("indented block missing: {:?}", p.markdown));
+            assert!(
+                lines[k - 1].is_empty(),
+                "the indented block must not merge into the previous block: {:?}",
                 p.markdown
             );
         }
@@ -2542,17 +2758,23 @@ mod tests {
             let md = "- Infrastructure\n  1. Kubernetes\n  2. PostgreSQL\n     - pgvector\n     - Replication\n  3. Observability\n";
             let p = prepare(md, Path::new("/d"));
             assert_eq!(p.lists.len(), 1, "{:?}", p.markdown);
-            let texts: Vec<&str> = p
-                .lists
-                .values()
-                .next()
-                .unwrap()
-                .items
-                .iter()
-                .map(|i| i.text.as_str())
-                .collect();
-            assert!(texts.contains(&"pgvector"), "{texts:?}");
-            assert!(texts.contains(&"Replication"), "{texts:?}");
+            let items = &p.lists.values().next().unwrap().items;
+            let shape: Vec<(u8, &str)> = items.iter().map(|i| (i.depth, i.text.as_str())).collect();
+            assert_eq!(
+                shape,
+                vec![
+                    (0, "Infrastructure"),
+                    (1, "Kubernetes"),
+                    (1, "PostgreSQL"),
+                    (2, "pgvector"),
+                    (2, "Replication"),
+                    (1, "Observability"),
+                ],
+                "nested bullets must sit at depth 2 under the ordered item: {shape:?}"
+            );
+            assert!(matches!(items[1].kind, ListKind::Ordered(1, '.')));
+            assert!(matches!(items[3].kind, ListKind::Bullet));
+            assert!(matches!(items[4].kind, ListKind::Bullet));
             assert!(
                 !p.markdown.contains("     - pgvector"),
                 "nested bullet must not fall through to the library: {:?}",
@@ -3178,6 +3400,21 @@ mod tests {
         }
 
         #[test]
+        fn fragment_and_query_in_image_targets_do_not_break_the_image() {
+            let md = "![a](pics/x.png#frag) ![b](pics/y.png?raw=1)\n";
+            let p = prepare(md, Path::new("/docs"));
+            let out = p.paragraphs.values().next().unwrap();
+            assert!(
+                out.contains("![a](file:///docs/pics/x.png#frag)"),
+                "{out:?}"
+            );
+            assert!(
+                out.contains("![b](file:///docs/pics/y.png?raw=1)"),
+                "{out:?}"
+            );
+        }
+
+        #[test]
         fn image_syntax_inside_inline_code_is_left_verbatim() {
             let md = "use `![x](a.png)` literally\n";
             let p = prepare(md, Path::new("/docs"));
@@ -3427,6 +3664,28 @@ mod audit_regressions {
         );
         let visible: String = runs.iter().map(|run| run.text.as_str()).collect();
         assert!(visible.contains("~~~three tildes inline~~~"), "{visible:?}");
+    }
+
+    #[test]
+    fn single_tilde_is_not_strikethrough() {
+        let line = "T-GF-010: a ~single tilde~ stays literal; ~~two~~ strike.";
+        let p = prepare(line, std::path::Path::new("/d"));
+        let prose = p.paragraphs.values().next().expect("paragraph");
+        let runs = crate::justify::parse_inline(prose);
+        assert!(
+            runs.iter()
+                .all(|run| !matches!(run.kind, crate::justify::RunKind::Strike)
+                    || !run.text.contains("single")),
+            "{runs:?}"
+        );
+        let visible: String = runs.iter().map(|run| run.text.as_str()).collect();
+        assert!(visible.contains("~single tilde~"), "{visible:?}");
+        assert!(
+            runs.iter()
+                .any(|run| matches!(run.kind, crate::justify::RunKind::Strike)
+                    && run.text == "two"),
+            "{runs:?}"
+        );
     }
 
     #[test]

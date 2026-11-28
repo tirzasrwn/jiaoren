@@ -1047,10 +1047,12 @@ mod tests {
             );
             // Inline images are rewritten in the document layer and painted by
             // the library; a missing local file must fall back to its alt text
-            // there too, not just in the standalone <mdimg> error line.
+            // there too, not just in the standalone <mdimg> error line. Use the
+            // crate root as the document directory: it exists, and the relative
+            // image name does not, so nothing is read or written.
             let p = crate::doc::prepare(
                 "see ![Alt text for missing image](./jiaoren-missing-image.png)",
-                Path::new("/tmp"),
+                Path::new(env!("CARGO_MANIFEST_DIR")),
             );
             assert!(
                 p.paragraphs
