@@ -730,21 +730,16 @@ impl ImageUi {
     }
 
     fn draw_error(&self, ui: &mut egui::Ui, spec: &ImageSpec, msg: &str) {
-        // The path appears once, in the label; the decode error carries only
-        // the reason. The author's alt text stands in for the missing picture.
-        ui.colored_label(egui::Color32::RED, error_label(spec, msg));
+        // the reason.
+        ui.colored_label(
+            egui::Color32::RED,
+            format!("image error: {}: {msg}", spec.src),
+        );
     }
 }
 
-/// Error line for a missing or undecodable image: the path, the reason and the
-/// alt text, so a broken picture is still identified by its label.
 fn error_label(spec: &ImageSpec, msg: &str) -> String {
-    let alt = spec.alt.trim();
-    if alt.is_empty() {
-        format!("image error: {}: {msg}", spec.src)
-    } else {
-        format!("image error: {}: {msg} ({alt})", spec.src)
-    }
+    format!("image error: {}: {msg}", spec.src)
 }
 
 /// One weak line under an inline image: the title when present, else the alt
