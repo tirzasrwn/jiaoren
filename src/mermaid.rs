@@ -64,6 +64,9 @@ pub enum RenderError {
     /// Chromium could not be spawned.
     #[error("spawn chromium {0}")]
     Spawn(String),
+    /// The cache directory is not a private, real directory.
+    #[error("{0}")]
+    Cache(String),
     /// The temporary HTML page could not be written.
     #[error("write html: {0}")]
     HtmlWrite(String),
@@ -93,6 +96,44 @@ const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// still-running older jr binary keeps its browser.
 const CHROMIUM_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// Displayed parser-error cap: a hostile or merely huge Mermaid error must not
+/// push the document off screen.
+const MAX_ERROR_LINES: usize = 40;
+const MAX_ERROR_CHARS: usize = 2_000;
+
+/// Shorten an error for the contained diagram box, marking the cut.
+fn cap_error_text(text: &str) -> String {
+    let too_long = text.lines().count() > MAX_ERROR_LINES || text.chars().count() > MAX_ERROR_CHARS;
+    if !too_long {
+        return text.to_string();
+    }
+    let head: String = text
+        .lines()
+        .take(MAX_ERROR_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let head: String = head.chars().take(MAX_ERROR_CHARS).collect();
+    format!("{head}\n… (truncated)")
+}
+
+/// Read a cached `.err`, capping text written by an older build too. A
+/// non-deterministic message written by an older build is dropped so it cannot
+/// stick forever; `None` means "retry".
+fn read_cached_err(path: &Path) -> Option<String> {
+    let msg = fs::read_to_string(path).unwrap_or_else(|_| "render failed".to_string());
+    if !is_deterministic_render_error(&msg) {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    Some(cap_error_text(&msg))
+}
+
+/// Whether a failed render is deterministic enough to cache. A spawn failure or
+/// a plain non-zero Chromium exit may be transient, so it must be retried.
+fn is_deterministic_render_error(msg: &str) -> bool {
+    msg.contains("Parse error") || msg.contains("Lexical error")
+}
+
 /// Whether `modified` is older than `grace` relative to `now`.
 fn older_than(
     modified: Option<std::time::SystemTime>,
@@ -113,6 +154,21 @@ pub fn clean_cache(all: bool) -> std::io::Result<(u64, usize)> {
 }
 
 fn clean_cache_dir(dir: &Path, all: bool) -> std::io::Result<(u64, usize)> {
+    // Never follow a symlinked root: `read_dir` + `remove_dir_all` would empty
+    // the link target instead of the cache. A missing cache is already clean.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {
+            ensure_private_dir(dir).map_err(std::io::Error::other)?;
+        }
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "refusing to clean {}: not a directory",
+                dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e),
+    }
     let kinds: &[CacheKind] = if all {
         &[
             CacheKind::Svg,
@@ -135,18 +191,25 @@ fn clean_cache_dir(dir: &Path, all: bool) -> std::io::Result<(u64, usize)> {
         if !all && (name == "chromium" || name == "fonts") {
             continue;
         }
-        let meta = entry.metadata().ok();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         // A young temp may be an in-flight write of another jr instance; its
         // rename would fail if we removed it.
-        if name.ends_with(".tmp")
-            && meta.as_ref().is_some_and(|m| m.is_file())
-            && !older_than(meta.and_then(|m| m.modified().ok()), now, TMP_GRACE)
-        {
+        let meta = if file_type.is_file() {
+            entry.metadata().ok()
+        } else {
+            None
+        };
+        let young_tmp = meta.is_some_and(|m| !older_than(m.modified().ok(), now, TMP_GRACE));
+        if name.ends_with(".tmp") && young_tmp {
             continue;
         }
         let path = entry.path();
         let (entry_bytes, entry_files) = path_size(&path)?;
-        if path.is_dir() {
+        // `file_type` gives the link itself for a symlink; unlink it and never
+        // touch whatever it points at.
+        if file_type.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
             fs::remove_file(&path)?;
@@ -159,8 +222,14 @@ fn clean_cache_dir(dir: &Path, all: bool) -> std::io::Result<(u64, usize)> {
 }
 
 fn path_size(path: &Path) -> std::io::Result<(u64, usize)> {
-    if path.is_file() {
-        return Ok((fs::metadata(path)?.len(), 1));
+    // `symlink_metadata` never follows a link, so bytes that would not be
+    // removed by unlinking the link are not reported.
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_file() {
+        return Ok((meta.len(), 1));
+    }
+    if !meta.is_dir() {
+        return Ok((0, 0));
     }
     let mut bytes = 0u64;
     let mut files = 0usize;
@@ -245,10 +314,31 @@ fn chromium_command(chromium: &Path, html: &Path, sandbox: bool) -> Command {
     cmd
 }
 
-/// Run `cmd` with captured output, killing it once `limit` elapses.
+/// SIGKILL the whole process group led by `pgid`, then reap the child exactly
+/// once. The child was spawned with `process_group(0)`, so `pgid == child.id()`.
+fn kill_group_and_wait(child: &mut std::process::Child, pgid: u32) -> std::io::Result<()> {
+    // SAFETY: `pgid` is the process-group id of the child spawned with
+    // `process_group(0)`; killpg targets only that group.
+    let rc = unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+    if rc != 0 {
+        // Best effort if the group is already gone; still make wait return.
+        let _ = child.kill();
+    }
+    child.wait().map(|_| ())
+}
+
+/// Run `cmd` with captured output, killing its whole process group once
+/// `limit` elapses.
 fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    use std::os::unix::process::CommandExt;
+
+    // Own process group so a timeout can kill Chromium's helpers too. A plain
+    // `kill` only reaps the browser process and leaks its children.
+    cmd.process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let group = child.id();
     let mut stdout = child
         .stdout
         .take()
@@ -270,24 +360,49 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         buf
     });
     let deadline = Instant::now() + limit;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let mut timed_out = false;
+    let mut status = None;
+    let mut error = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = kill_group_and_wait(&mut child, group);
+                error = Some(e);
+                break;
+            }
         }
         if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "render timed out",
-            ));
+            timed_out = true;
+            match kill_group_and_wait(&mut child, group) {
+                Ok(()) => {}
+                Err(e) => error = Some(e),
+            }
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
+    }
+    // Joining after the child is gone also reaps the pipe readers.
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if let Some(e) = error {
+        return Err(e);
+    }
+    if timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "render timed out",
+        ));
+    }
+    let status = status.ok_or_else(|| std::io::Error::other("render process exited oddly"))?;
     Ok(Output {
         status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -298,23 +413,26 @@ fn clean_error(raw: &str) -> String {
         .split("</div>")
         .next()
         .unwrap_or("mermaid error");
-    text.replace("&lt;", "<")
+    let text = text
+        .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&amp;", "&")
-        .trim()
-        .to_string()
+        .replace("&amp;", "&");
+    cap_error_text(text.trim())
 }
 
 impl Renderer {
     /// Renderer using the user cache dir, with no Chromium discovered yet.
     pub fn new() -> Self {
         let cache_dir = cache_root();
-        ensure_private_dir(&cache_dir).ok();
-        // Startup cleanup: renders and scripts from older Mermaid or Chromium
-        // versions are never read again.
-        prune_cache(&cache_dir);
+        // Do not touch a cache that is not a real private directory; `render`
+        // reports the failure instead of quietly using it.
+        if ensure_private_dir(&cache_dir).is_ok() {
+            // Startup cleanup: renders and scripts from older Mermaid or
+            // Chromium versions are never read again.
+            prune_cache(&cache_dir);
+        }
         let mermaid_js = std::env::var_os("JIAOREN_MERMAID_JS")
             .map(PathBuf::from)
             // Versioned filename: a bump must not reuse the old script.
@@ -346,21 +464,22 @@ impl Renderer {
         }
         let err = self.err_path(id, theme);
         if err.exists() {
-            let msg = fs::read_to_string(&err).unwrap_or_else(|_| "render failed".to_string());
-            return Some(Err(msg));
+            return read_cached_err(&err).map(Err);
         }
         None
     }
 
     /// Render `source` to an SVG on disk, reusing or writing the cache.
     pub fn render(&self, id: &str, source: &str, theme: Theme) -> Result<PathBuf, RenderError> {
+        // Fail closed: no download, no exec and no cache write in a directory
+        // another user could plant artifacts in.
+        ensure_private_dir(&self.cache_dir).map_err(RenderError::Cache)?;
         let svg = self.svg_path(id, theme);
         if svg.exists() {
             return Ok(svg);
         }
         let err = self.err_path(id, theme);
-        if err.exists() {
-            let msg = fs::read_to_string(&err).unwrap_or_else(|_| "render failed".to_string());
+        if let Some(msg) = read_cached_err(&err) {
             return Err(RenderError::MermaidJs(msg));
         }
 
@@ -393,7 +512,7 @@ impl Renderer {
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
-            self.write_err(id, theme, &msg);
+            self.write_deterministic_err(id, theme, &msg);
             return Err(RenderError::MermaidJs(msg));
         }
 
@@ -402,7 +521,7 @@ impl Renderer {
         // at the output div's rendered text.
         if let Some(pos) = stdout.find("id=\"out\">ERR:") {
             let msg = clean_error(&stdout[pos..]);
-            self.write_err(id, theme, &msg);
+            self.write_deterministic_err(id, theme, &msg);
             return Err(RenderError::MermaidJs(msg));
         }
 
@@ -410,7 +529,7 @@ impl Renderer {
             Some(s) => s,
             None => {
                 let err = RenderError::NoSvg;
-                self.write_err(id, theme, &err.to_string());
+                self.write_deterministic_err(id, theme, &err.to_string());
                 return Err(err);
             }
         };
@@ -444,7 +563,15 @@ impl Renderer {
 
     fn write_err(&self, id: &str, theme: Theme, msg: &str) {
         let p = self.err_path(id, theme);
-        self.atomic_write(&p, msg.as_bytes()).ok();
+        self.atomic_write(&p, cap_error_text(msg).as_bytes()).ok();
+    }
+
+    /// Cache only a deterministic Mermaid error. A transient Chromium failure
+    /// must not become permanent for this render version and theme.
+    fn write_deterministic_err(&self, id: &str, theme: Theme, msg: &str) {
+        if is_deterministic_render_error(msg) {
+            self.write_err(id, theme, msg);
+        }
     }
 
     fn atomic_write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -473,31 +600,82 @@ impl Renderer {
         &self,
         progress: &mut impl FnMut(&str),
     ) -> Result<(), RenderError> {
-        if self.mermaid_js.exists() {
-            return Ok(());
+        // Only the managed copy is hash-pinned; `JIAOREN_MERMAID_JS` is the
+        // user's own file and may legitimately differ.
+        let managed = self.mermaid_js == managed_mermaid_js(&self.cache_dir);
+        if managed {
+            ensure_private_dir(&self.cache_dir).map_err(RenderError::Cache)?;
         }
-        let tmp = PathBuf::from(format!(
-            "{}.{}.tmp",
-            self.mermaid_js.display(),
-            std::process::id()
-        ));
-        progress(&format!("mermaid: downloading 0% ({MERMAID_VERSION})…"));
-        let downloaded =
-            crate::download::curl(MERMAID_URL, &tmp, 60, MAX_MERMAID_BYTES, &mut |pct| {
+        let expected = managed.then_some(MERMAID_SHA256);
+        let installed = install_mermaid_js(&self.mermaid_js, expected, &mut |tmp| {
+            progress(&format!("mermaid: downloading 0% ({MERMAID_VERSION})…"));
+            crate::download::curl(MERMAID_URL, tmp, 60, MAX_MERMAID_BYTES, &mut |pct| {
                 progress(&format!("mermaid: downloading {pct}% ({MERMAID_VERSION})…"));
-            });
-        if let Err(e) = downloaded {
-            let _ = fs::remove_file(&tmp);
-            return Err(RenderError::MermaidJs(e));
+            })
+        })?;
+        if installed {
+            store::record_artifact(CacheKind::MermaidJs, MERMAID_VERSION, "", &self.mermaid_js);
+            progress("mermaid: ready");
         }
-        crate::download::verify_sha256(&tmp, MERMAID_SHA256, "mermaid.min.js")
-            .map_err(RenderError::MermaidJs)?;
-        fs::rename(&tmp, &self.mermaid_js)
-            .map_err(|e| RenderError::MermaidJs(format!("rename mermaid js: {e}")))?;
-        store::record_artifact(CacheKind::MermaidJs, MERMAID_VERSION, "", &self.mermaid_js);
-        progress("mermaid: ready");
         Ok(())
     }
+}
+
+/// Path of jiaoren's own mermaid.js copy.
+fn managed_mermaid_js(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(format!("mermaid-{MERMAID_VERSION}.min.js"))
+}
+
+/// One download at a time per process: first-run diagram workers all call
+/// `ensure_mermaid_js`, and a shared temp path would truncate and corrupt.
+static MERMAID_DOWNLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Verify `path` against `expected`, removing a mismatch so it is never reused.
+fn mermaid_js_matches(path: &Path, expected: &str) -> bool {
+    let ok =
+        crate::download::sha256_file(path).is_ok_and(|hash| hash.eq_ignore_ascii_case(expected));
+    if !ok {
+        let _ = fs::remove_file(path);
+    }
+    ok
+}
+
+/// Install `dest` if it is missing or fails its pinned hash. The download runs
+/// under a process-wide lock into a unique temp file, and the rename only
+/// happens after a verified hash, so a failed attempt leaves no artifact.
+/// Returns whether a download happened.
+fn install_mermaid_js(
+    dest: &Path,
+    expected: Option<&str>,
+    download: &mut impl FnMut(&Path) -> Result<(), String>,
+) -> Result<bool, RenderError> {
+    let _lock = MERMAID_DOWNLOAD_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if dest.exists() && expected.is_none_or(|hash| mermaid_js_matches(dest, hash)) {
+        return Ok(false);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = PathBuf::from(format!(
+        "{}.{}-{nanos}.tmp",
+        dest.display(),
+        std::process::id()
+    ));
+    if let Err(e) = download(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RenderError::MermaidJs(e));
+    }
+    if let Some(hash) = expected {
+        crate::download::verify_sha256(&tmp, hash, "mermaid.min.js")
+            .map_err(RenderError::MermaidJs)?;
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RenderError::MermaidJs(format!("rename mermaid js: {e}")));
+    }
+    Ok(true)
 }
 
 /// jiaoren's own cache directory (`<XDG_CACHE_HOME or ~/.cache>/jiaoren`).
@@ -584,6 +762,10 @@ pub const MANAGED_VERSION: &str = "158.0.8127.36";
 /// Verified before `unzip` ever sees the archive.
 const CHROMIUM_SHA256: &str = "2d3a23017323c54fd457a678e4351f895c4076d8050e39d5aa6247f93448b73a";
 
+/// A real chrome-headless-shell is far larger. Anything smaller at the managed
+/// path is a planted script, not the browser this program installed.
+const MIN_MANAGED_CHROMIUM_BYTES: u64 = 1024 * 1024;
+
 /// PATH names tried, in order, before the managed install.
 const CHROMIUM_NAMES: [&str; 4] = [
     "chrome-headless-shell",
@@ -634,7 +816,21 @@ pub fn find_chromium(cache_dir: &Path) -> Option<PathBuf> {
         }
     }
     let managed = managed_chromium_path(cache_dir);
-    is_executable(&managed).then_some(managed)
+    is_trusted_managed_binary(&managed).then_some(managed)
+}
+
+/// The managed path is only executable when it is a regular file owned by the
+/// current user, of plausible size, and executable — no symlink, no planted
+/// script from another account.
+fn is_trusted_managed_binary(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.uid() == effective_uid()
+        && meta.len() >= MIN_MANAGED_CHROMIUM_BYTES
+        && meta.permissions().mode() & 0o111 != 0
 }
 
 /// Return an existing Chromium, or download the pinned `chrome-headless-shell`
@@ -733,6 +929,7 @@ fn install_chromium_with(
     cache_dir: &Path,
     progress: &mut impl FnMut(&str),
 ) -> Result<PathBuf, String> {
+    ensure_private_dir(cache_dir)?;
     let _lock = acquire_install_lock(cache_dir)?;
     // Another instance may have installed while we waited for the lock.
     if let Some(p) = find_chromium(cache_dir) {
@@ -953,7 +1150,8 @@ fn strip_quoted_alias_line(line: &str) -> Option<String> {
 fn slice_svg(stdout: &str) -> Option<&str> {
     let start = stdout.find("<svg")?;
     let end = stdout.rfind("</svg>")? + "</svg>".len();
-    Some(&stdout[start..end])
+    // Adversarial output can put the closing tag before the opening one.
+    (end > start).then(|| &stdout[start..end])
 }
 
 /// First attribute value for `name` within an opening tag, any quote style,
@@ -1028,7 +1226,10 @@ pub fn parse_svg_size(svg: &str) -> Option<(f32, f32)> {
 mod tests {
     mod mermaid {
         use super::super::*;
-        use std::sync::Mutex;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
 
         /// Every test that mutates process env holds this, so they never race.
         static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1071,6 +1272,22 @@ mod tests {
             }
         }
 
+        fn temp_dir(tag: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("jiaoren-{tag}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn executable(path: &Path, body: &str) {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         #[test]
         fn render_error_messages_are_unchanged() {
             assert_eq!(
@@ -1084,6 +1301,10 @@ mod tests {
             assert_eq!(
                 RenderError::Spawn("/x/chromium: nope".into()).to_string(),
                 "spawn chromium /x/chromium: nope"
+            );
+            assert_eq!(
+                RenderError::Cache("/x is not a directory".into()).to_string(),
+                "/x is not a directory"
             );
             assert_eq!(
                 RenderError::HtmlWrite("e".into()).to_string(),
@@ -1331,10 +1552,10 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             let r = test_renderer(&d);
             assert!(r.cached("k", Theme::Light).is_none());
-            std::fs::write(r.err_path("k", Theme::Light), "boom").unwrap();
+            std::fs::write(r.err_path("k", Theme::Light), "Parse error: boom").unwrap();
             match r.cached("k", Theme::Light) {
                 // The cached `.err` text reaches the UI verbatim.
-                Some(Err(msg)) => assert_eq!(msg, "boom"),
+                Some(Err(msg)) => assert_eq!(msg, "Parse error: boom"),
                 _ => panic!("expected cached error"),
             }
             std::fs::write(r.svg_path("k", Theme::Light), b"svg").unwrap();
@@ -1444,7 +1665,7 @@ mod tests {
                 "chromium/{MANAGED_VERSION}/chrome-headless-shell-linux64/chrome-headless-shell"
             )));
             fs::create_dir_all(bin.parent().unwrap()).unwrap();
-            fs::write(&bin, b"#!/bin/sh\n").unwrap();
+            fs::write(&bin, vec![0u8; MIN_MANAGED_CHROMIUM_BYTES as usize + 1]).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
 
             let _env = EnvVar::unset("JIAOREN_CHROMIUM");
@@ -1641,6 +1862,280 @@ mod tests {
             );
             assert_eq!(first_bytes, fs::read(&r.mermaid_js).unwrap());
             let _ = fs::remove_dir_all(&d);
+        }
+
+        // C-02: --clean-cache must never follow a symlinked cache root.
+        #[test]
+        fn clean_cache_refuses_a_symlinked_root() {
+            let base = temp_dir("clean-link-root");
+            let target = base.join("target");
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("keep.svg"), b"keep").unwrap();
+            let link = base.join("cache");
+            symlink(&target, &link).unwrap();
+            let err = clean_cache_dir(&link, false).unwrap_err();
+            assert!(err.to_string().contains("not a directory"), "{err}");
+            assert!(
+                target.join("keep.svg").exists(),
+                "symlink target must survive"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // C-02: a planted entry symlink is unlinked, never traversed.
+        #[test]
+        fn clean_cache_unlinks_entry_symlink_without_touching_its_target() {
+            let base = temp_dir("clean-link-entry");
+            let outside = base.join("outside.txt");
+            fs::write(&outside, b"do not delete").unwrap();
+            let cache = base.join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            symlink(&outside, cache.join("planted.svg")).unwrap();
+            fs::write(cache.join("real.svg"), b"svg!").unwrap();
+            let (bytes, files) = clean_cache_dir(&cache, false).unwrap();
+            assert_eq!((bytes, files), (4, 1));
+            assert!(fs::symlink_metadata(cache.join("planted.svg")).is_err());
+            assert!(outside.exists(), "symlink target must survive");
+            assert!(!cache.join("real.svg").exists());
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // C-03: a cache that is not a real private directory fails closed.
+        #[test]
+        fn render_refuses_a_symlinked_cache_dir() {
+            let base = temp_dir("render-link-cache");
+            let target = base.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let link = base.join("cache");
+            symlink(&target, &link).unwrap();
+            let r = Renderer {
+                chromium: Some(PathBuf::from("/nonexistent/chrome")),
+                mermaid_js: link.join("mermaid.min.js"),
+                cache_dir: link,
+            };
+            match r.render("k", "graph TD; A-->B;", Theme::Light) {
+                Err(RenderError::Cache(msg)) => {
+                    assert!(msg.contains("not a directory"), "{msg}");
+                }
+                other => panic!("expected a cache error, got {other:?}"),
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // C-03: a cached mermaid.js is only reused when its hash matches.
+        #[test]
+        fn cached_mermaid_js_is_verified_against_its_hash() {
+            let d = temp_dir("js-hash");
+            let js = d.join("mermaid.min.js");
+            fs::write(&js, b"abc").unwrap();
+            let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert!(mermaid_js_matches(&js, good));
+            assert!(!mermaid_js_matches(&js, &"0".repeat(64)));
+            // A mismatch is removed instead of trusted.
+            fs::write(&js, b"abc").unwrap();
+            assert!(!mermaid_js_matches(&js, &"0".repeat(64)));
+            assert!(!js.exists(), "mismatched cache artifact must be removed");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn failed_mermaid_download_leaves_no_partial_file() {
+            let d = temp_dir("js-fail");
+            let dest = d.join("mermaid.min.js");
+            fs::write(&dest, b"abc").unwrap();
+            let mut attempts = 0;
+            let err = install_mermaid_js(&dest, Some(&"0".repeat(64)), &mut |_tmp| {
+                attempts += 1;
+                Err("offline".to_string())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("offline"), "{err}");
+            assert_eq!(attempts, 1, "a bad cached copy is replaced");
+            assert!(!dest.exists());
+            assert!(
+                fs::read_dir(&d).unwrap().next().is_none(),
+                "no partial temp file may remain"
+            );
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // C-05: concurrent first-run callers share one download.
+        #[test]
+        fn mermaid_download_is_single_flight() {
+            let d = temp_dir("js-single-flight");
+            let dest = d.join("mermaid.min.js");
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let (started_tx, started_rx) = mpsc::channel();
+            let (dest_a, count_a) = (dest.clone(), Arc::clone(&downloads));
+            let first = std::thread::spawn(move || {
+                install_mermaid_js(&dest_a, None, &mut |tmp| {
+                    count_a.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(150));
+                    fs::write(tmp, b"one").unwrap();
+                    Ok(())
+                })
+            });
+            started_rx.recv().unwrap();
+            let (dest_b, count_b) = (dest.clone(), Arc::clone(&downloads));
+            let second = std::thread::spawn(move || {
+                install_mermaid_js(&dest_b, None, &mut |tmp| {
+                    count_b.fetch_add(1, Ordering::SeqCst);
+                    fs::write(tmp, b"two").unwrap();
+                    Ok(())
+                })
+            });
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+            assert_eq!(downloads.load(Ordering::SeqCst), 1, "one download only");
+            assert_eq!(fs::read(&dest).unwrap(), b"one");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // C-03: only a regular, current-user, plausible-sized managed binary
+        // may be executed.
+        #[test]
+        fn managed_chromium_must_be_a_regular_owned_file() {
+            let base = temp_dir("managed-trust");
+            let bin = managed_chromium_path(&base);
+            fs::create_dir_all(&bin).unwrap();
+            assert!(
+                !is_trusted_managed_binary(&bin),
+                "a directory is not a binary"
+            );
+            fs::remove_dir(&bin).unwrap();
+
+            let real = base.join("real");
+            fs::write(&real, vec![0u8; MIN_MANAGED_CHROMIUM_BYTES as usize + 1]).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(&real, &bin).unwrap();
+            assert!(!is_trusted_managed_binary(&bin), "a symlink is not trusted");
+            fs::remove_file(&bin).unwrap();
+
+            executable(&bin, "#!/bin/sh\n");
+            assert!(
+                !is_trusted_managed_binary(&bin),
+                "a planted shell script is too small"
+            );
+
+            fs::write(&bin, vec![0u8; MIN_MANAGED_CHROMIUM_BYTES as usize + 1]).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_trusted_managed_binary(&bin));
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // C-06: a spawn failure or plain non-zero exit is transient.
+        #[test]
+        fn only_deterministic_mermaid_errors_are_cached() {
+            assert!(is_deterministic_render_error(
+                "Parse error on line 2: A --> B"
+            ));
+            assert!(is_deterministic_render_error("Lexical error on line 1"));
+            assert!(!is_deterministic_render_error(
+                "chromium exited signal: 9: boom"
+            ));
+            assert!(!is_deterministic_render_error("spawn chromium: not found"));
+        }
+
+        #[test]
+        fn failed_render_without_parse_error_is_not_cached() {
+            let d = temp_dir("render-transient");
+            let bin = d.join("chrome");
+            executable(&bin, "#!/bin/sh\nexit 1\n");
+            let mut r = test_renderer(&d);
+            r.chromium = Some(bin);
+            fs::write(&r.mermaid_js, b"// js").unwrap();
+            assert!(r.render("k", "graph TD; A-->B;", Theme::Light).is_err());
+            assert!(
+                !r.err_path("k", Theme::Light).exists(),
+                "a transient chromium failure must be retried next launch"
+            );
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn transient_error_cached_by_an_older_build_is_dropped() {
+            let d = temp_dir("render-stale-err");
+            let r = test_renderer(&d);
+            let err = r.err_path("k", Theme::Light);
+            fs::write(&err, "chromium exited signal: 9: boom").unwrap();
+            assert!(r.cached("k", Theme::Light).is_none());
+            assert!(!err.exists(), "a transient cached error must not stick");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn parse_error_box_is_still_cached() {
+            let d = temp_dir("render-parse");
+            let bin = d.join("chrome");
+            executable(
+                &bin,
+                "#!/bin/sh\nprintf 'id=\"out\">ERR:Parse error on line 2: A</div>'\n",
+            );
+            let mut r = test_renderer(&d);
+            r.chromium = Some(bin);
+            fs::write(&r.mermaid_js, b"// js").unwrap();
+            assert!(r.render("k", "graph TD; A-->B;", Theme::Light).is_err());
+            let cached = fs::read_to_string(r.err_path("k", Theme::Light)).unwrap();
+            assert!(cached.contains("Parse error"), "{cached}");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // C-07: the timeout kills the whole process group, not just the shell.
+        #[test]
+        fn timeout_kills_the_process_group_and_does_not_hang() {
+            let d = temp_dir("render-timeout");
+            let pidfile = d.join("pid");
+            // Absolute: sibling tests temporarily replace PATH.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(format!("sleep 30 & echo $! > {}; wait", pidfile.display()));
+            let start = Instant::now();
+            let err = output_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "kill must not hang"
+            );
+            let pid: i32 = fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut alive = true;
+            for _ in 0..50 {
+                if !pid_is_alive(pid) {
+                    alive = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive {
+                // Safety net before failing, so this test leaks nothing.
+                // SAFETY: signalling a test child pid; no preconditions.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            assert!(!alive, "grandchild {pid} survived the timeout");
+            let _ = fs::remove_dir_all(&d);
+        }
+
+        // C-08: adversarial concatenation must not panic.
+        #[test]
+        fn svg_slice_rejects_end_before_start() {
+            assert_eq!(slice_svg("</svg><svg>"), None);
+            assert_eq!(slice_svg("<svg>ok</svg>"), Some("<svg>ok</svg>"));
+            assert_eq!(slice_svg("no svg here"), None);
+        }
+
+        // Hostile audit: an enormous parser error must not push the document.
+        #[test]
+        fn long_error_text_is_capped() {
+            let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
+            let capped = cap_error_text(&text);
+            assert!(capped.ends_with("(truncated)"), "{capped}");
+            assert!(capped.lines().count() <= MAX_ERROR_LINES + 1);
+            assert!(capped.len() <= MAX_ERROR_CHARS + 64);
+            assert_eq!(cap_error_text("short\n"), "short\n");
         }
 
         #[test]
