@@ -244,14 +244,14 @@ mod tests {
         }
 
         #[test]
-        fn sequence_number_colour_contrasts_with_the_badge() {
-            // Mermaid fills the autonumber badge circle with `textColor` and the
+        fn sequence_number_colour_is_readable_on_the_badge() {
+            // Mermaid fills the autonumber badge circle with `signalColor` and the
             // digit with `sequenceNumberColor`; its derived default is illegible.
             for theme in [Theme::Light, Theme::Dark] {
                 let vars = mermaid_variables(theme);
                 let number = variable(vars, "sequenceNumberColor")
                     .expect("mermaid_variables must set sequenceNumberColor");
-                let badge = variable(vars, "textColor").expect("textColor is set");
+                let badge = variable(vars, "signalColor").expect("signalColor is set");
                 let ratio = contrast(number, badge);
                 assert!(
                     ratio >= 3.0,
