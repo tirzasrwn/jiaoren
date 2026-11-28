@@ -934,7 +934,9 @@ fn strip_quoted_alias_line(line: &str) -> Option<String> {
     let after_keyword = stmt
         .strip_prefix("participant ")
         .or_else(|| stmt.strip_prefix("actor "))?;
-    let (_, alias) = after_keyword.split_once(" as ")?;
+    // rsplit: the first " as " can sit inside a quoted participant id
+    // (`create participant "A as B" as "C"`), the last one is the alias separator.
+    let (_, alias) = after_keyword.rsplit_once(" as ")?;
     // Keep the quotes when stripping them would be ambiguous or corrupt the
     // label: an empty alias, edge whitespace, a nested quote, or Mermaid
     // syntax (` as `, `#`, `;`).
@@ -1603,6 +1605,13 @@ mod tests {
             assert_eq!(
                 strip_quoted_sequence_aliases(create),
                 "sequenceDiagram\n    create participant \"X\" as Y\n"
+            );
+            // The quoted participant id itself contains " as ": the alias is the
+            // tail after the LAST separator, so it still loses its quotes.
+            let quoted_id = "sequenceDiagram\n    participant \"A as B\" as \"C\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(quoted_id),
+                "sequenceDiagram\n    participant \"A as B\" as C\n"
             );
         }
 
