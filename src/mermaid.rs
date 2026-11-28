@@ -935,15 +935,17 @@ fn strip_quoted_alias_line(line: &str) -> Option<String> {
         .strip_prefix("participant ")
         .or_else(|| stmt.strip_prefix("actor "))?;
     let (_, alias) = after_keyword.split_once(" as ")?;
-    if alias.len() < 2 || !alias.starts_with('"') || !alias.ends_with('"') {
-        return None;
-    }
+    // Keep the quotes when stripping them would be ambiguous or corrupt the
+    // label: an empty alias, edge whitespace, a nested quote, or Mermaid
+    // syntax (` as `, `#`, `;`).
+    let inner = alias
+        .strip_prefix('"')
+        .and_then(|a| a.strip_suffix('"'))
+        .filter(|inner| !inner.is_empty() && inner.trim() == *inner)
+        .filter(|inner| !inner.contains(['"', '#', ';']))
+        .filter(|inner| !inner.contains(" as "))?;
     let cut = core.len() - alias.len();
-    Some(format!(
-        "{indent}{}{}{trailing}{ending}",
-        &core[..cut],
-        &alias[1..alias.len() - 1]
-    ))
+    Some(format!("{indent}{}{inner}{trailing}{ending}", &core[..cut]))
 }
 
 fn slice_svg(stdout: &str) -> Option<&str> {
@@ -1569,6 +1571,39 @@ mod tests {
             // A quoted alias outside a sequence diagram is not ours to rewrite.
             let flow = "graph TD;\n    participant A as \"X\"\n";
             assert_eq!(strip_quoted_sequence_aliases(flow), flow);
+        }
+
+        #[test]
+        fn quoted_alias_that_would_be_ambiguous_keeps_its_quotes() {
+            for line in [
+                "participant A as \"A \\\" as \\\" B\"",
+                "participant A as \"note #1\"",
+                "participant A as \"a;b\"",
+                "participant A as \" padded \"",
+                "participant A as \"\"",
+            ] {
+                let src = format!("sequenceDiagram\n    {line}\n");
+                assert_eq!(strip_quoted_sequence_aliases(&src), src, "{line}");
+            }
+        }
+
+        #[test]
+        fn quoted_alias_stripping_handles_crlf_comments_and_quoted_ids() {
+            let crlf = "sequenceDiagram\r\n    participant A as \"Service A\"\r\n    A->>B: hi\r\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(crlf),
+                "sequenceDiagram\r\n    participant A as Service A\r\n    A->>B: hi\r\n"
+            );
+            let commented = "%% diagram note\nsequenceDiagram\n    %% participant B as \"Keep\"\n    participant A as \"Service A\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(commented),
+                "%% diagram note\nsequenceDiagram\n    %% participant B as \"Keep\"\n    participant A as Service A\n"
+            );
+            let create = "sequenceDiagram\n    create participant \"X\" as \"Y\"\n";
+            assert_eq!(
+                strip_quoted_sequence_aliases(create),
+                "sequenceDiagram\n    create participant \"X\" as Y\n"
+            );
         }
 
         #[test]
