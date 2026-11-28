@@ -10,6 +10,8 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
   widths now scale with the document zoom instead of keeping full-size gaps.
 - The table and code copy icons scale with the document zoom instead of staying
   full size over tiny text.
+- Link underlines and strikethrough rules scale with the text instead of staying
+  a full-size 1 px bar when zoomed out.
 
 ## 0.7.1 — 2026-11-28
 

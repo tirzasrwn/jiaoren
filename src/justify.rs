@@ -940,7 +940,8 @@ fn push_frag(
             text_color,
             false,
             Stroke::NONE,
-            Stroke::new(1.0, text_color),
+            // Scale the rule with the text: 1 px at the 14 px base size.
+            Stroke::new((body.size / 14.0).max(0.5), text_color),
         ),
         RunKind::Link(_) => (
             body.clone(),
@@ -1464,11 +1465,14 @@ fn paint_at(
                     }
                     // One underline per link, spanning the spaces between its
                     // words; the same span owns clicks.
+                    // Underline thickness follows the row height, so a
+                    // zoomed-out link does not keep a full-size bar.
+                    let rule = (row_h * 0.05).clamp(0.5, 2.0);
                     for (lo, hi, color) in link_spans(&placements) {
                         painter.rect_filled(
                             Rect::from_min_size(
-                                Pos2::new(lo, y + row_h - 2.0),
-                                egui::vec2(hi - lo, 1.0),
+                                Pos2::new(lo, y + row_h - 2.0 * rule),
+                                egui::vec2(hi - lo, rule),
                             ),
                             0.0,
                             color,
