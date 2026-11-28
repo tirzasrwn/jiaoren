@@ -139,6 +139,9 @@ pub(crate) struct DiagramUi {
     /// background; diagrams show a placeholder instead of caching a
     /// "chromium missing" failure that would outlive the install.
     ready: bool,
+    /// Why the first-run download failed, while the gate is shut: every
+    /// diagram shows this contained error instead of retrying the download.
+    downloads_failed: Option<String>,
 }
 
 impl DiagramUi {
@@ -172,6 +175,7 @@ impl DiagramUi {
             popup_closed_with_ctrl: false,
             popup_fresh: false,
             ready: true,
+            downloads_failed: None,
         }
     }
 
@@ -221,12 +225,24 @@ impl DiagramUi {
         if ready {
             // A worker may have raced the gate; retry cleanly.
             self.failures.clear();
+            self.downloads_failed = None;
         }
+    }
+
+    /// The first-run download failed: keep the gate shut and show `message` on
+    /// every diagram. Opening it would make each visible diagram queue a render
+    /// and retry the download, blocking one after another.
+    pub(crate) fn downloads_failed(&mut self, message: String) {
+        self.ready = false;
+        self.downloads_failed = Some(message);
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, id: &str) {
         if !self.ready {
-            self.draw_preparing(ui);
+            match &self.downloads_failed {
+                Some(msg) => self.draw_error(ui, id, msg),
+                None => self.draw_preparing(ui),
+            }
             return;
         }
         let pad = table_pad(ui.text_style_height(&egui::TextStyle::Body));
@@ -792,6 +808,31 @@ mod tests {
 
         fn sources() -> HashMap<String, String> {
             HashMap::from([("abc".to_string(), "graph TD; A-->B;".to_string())])
+        }
+
+        #[test]
+        fn a_failed_first_run_download_keeps_diagrams_gated() {
+            let d = std::env::temp_dir().join(format!("jiaoren-gate-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+            });
+            let mut ui = DiagramUi::new(r, sources(), Theme::Light);
+            ui.set_ready(false);
+            ui.downloads_failed("chromium not available".into());
+            // A failed download must not open the gate: every visible diagram
+            // shows the contained error instead of queueing a render.
+            assert!(!ui.ready);
+            assert_eq!(
+                ui.downloads_failed.as_deref(),
+                Some("chromium not available")
+            );
+            assert!(lock(&ui.queue).is_empty());
+            // A successful download still opens it and clears the reason.
+            ui.set_ready(true);
+            assert!(ui.ready);
+            assert_eq!(ui.downloads_failed, None);
         }
 
         #[test]

@@ -12,24 +12,24 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
   into the body.
 - Text inside block-level HTML (`<div>`, `<table>`, …) is kept and drawn instead
   of disappearing.
-- Downloaded Chromium archives respect the size cap and are queued FIFO, so a
-  stale partial install cannot jump ahead of a good one.
-- The cache index ignores symlinks that point outside the cache and no longer
-  records private paths in its metadata.
-- One mermaid.js download is shared by every window instead of each instance
-  fetching its own copy.
-- A failed Mermaid render is retried once, the browser process tree is killed
-  after a timeout, and an oversized error message is truncated instead of
-  flooding the document.
+- Non-regular inputs (a FIFO, `/dev/stdin`, `<(…)` process substitution) are
+  rejected with a clear "not a regular file" error instead of being read as a
+  document.
+- One mermaid.js download per process: concurrent diagrams and windows in the
+  same process share it instead of each fetching its own copy.
+- A transient Mermaid render failure is not cached, so the next attempt or
+  launch tries again; a timed-out Chromium process tree is killed, and an
+  oversized error message is truncated instead of flooding the document.
 - `#fragment` links resolve like GitHub anchors: uppercase, spaces and
   percent-encoded fragments (`#Getting-Started`, `#my%20heading`) reach their
   heading, and duplicate headings answer to `-1`, `-2`, …
 - A file that cannot be read (non-UTF-8, too large, unreadable) no longer
   replaces the open document: `]`/`[` keeps the current file and reports why the
   target failed.
-- A failed mermaid.js download is reported as such instead of blaming Chromium.
+- A failed mermaid.js download is reported as such instead of blaming Chromium,
+  and diagrams show that reason instead of each retrying the download.
 - Zoom and theme changes are written to the database once after a short pause,
-  not on every key press.
+  not on every key press, and the write happens without waiting for more input.
 
 ### Changed
 

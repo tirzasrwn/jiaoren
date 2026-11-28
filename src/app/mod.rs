@@ -188,6 +188,15 @@ fn download_banner(err: &DownloadError) -> String {
     }
 }
 
+/// Short reason drawn inside a diagram that cannot render because the first-run
+/// download failed.
+fn download_failure_reason(err: &DownloadError) -> String {
+    match err {
+        DownloadError::Chromium(e) => format!("chromium not available ({e})"),
+        DownloadError::MermaidJs(e) => format!("mermaid.js not available ({e})"),
+    }
+}
+
 /// Renders an HTML placeholder through the diagram, table or paragraph UI.
 type HtmlFn = Box<dyn Fn(&mut egui::Ui, &str)>;
 
@@ -1093,14 +1102,22 @@ impl App {
         )
     }
 
-    /// Remember the current zoom, theme and this document's reading position.
-    /// The in-memory list updates now; the disk write is debounced by
-    /// [`Self::prefs_tick`] so a held `+` cannot rewrite the database per key.
-    fn save_prefs(&mut self) {
+    /// Arm the frame that runs the debounced write. After one key press the app
+    /// is otherwise idle and the file watcher arms no timer, so without this the
+    /// write would wait for later input.
+    fn remember_position(&mut self) {
         self.positions.retain(|(path, _)| path != &self.path);
         self.positions.insert(0, (self.path.clone(), self.scroll_y));
         self.positions.truncate(MAX_POSITIONS);
         self.prefs_save.mark(Instant::now());
+    }
+
+    /// Remember the change and arm the debounced disk write. The in-memory list
+    /// updates now; [`Self::prefs_tick`] writes once so a held `+` cannot
+    /// rewrite the database per key.
+    fn save_prefs(&mut self, ctx: &egui::Context) {
+        self.remember_position();
+        arm_prefs_save(ctx);
     }
 
     /// Write the preferences once the debounce window has elapsed.
@@ -1121,7 +1138,7 @@ impl App {
 
     /// Open the next/previous Markdown file in this document's directory,
     /// wrapping around. The reading column is re-homed to the top.
-    fn navigate(&mut self, delta: isize) {
+    fn navigate(&mut self, delta: isize, ctx: &egui::Context) {
         let dir = parent_dir(&self.path).to_path_buf();
         let files = documents_in(&dir);
         // Read the target before committing to it: a failed load keeps this
@@ -1135,7 +1152,7 @@ impl App {
             }
         };
         // Remember where this document was left before switching away.
-        self.save_prefs();
+        self.save_prefs(ctx);
         let position = files
             .iter()
             .position(|file| file == &next)
@@ -1216,13 +1233,22 @@ impl App {
             let had_progress = self.download_status.is_some();
             self.download_rx = None;
             self.download_status = None;
-            self.diagrams.borrow_mut().set_ready(true);
             match result {
-                Ok(()) if had_progress && self.font_rx.is_none() => {
-                    self.set_status("downloads ready");
+                Ok(()) => {
+                    // Only a successful download opens the diagram gate.
+                    self.diagrams.borrow_mut().set_ready(true);
+                    if had_progress && self.font_rx.is_none() {
+                        self.set_status("downloads ready");
+                    }
                 }
-                Err(msg) => self.download_error = Some(msg),
-                Ok(()) => {}
+                Err(err) => {
+                    // Keep diagrams gated: a visible diagram must show this
+                    // reason, not queue a render that retries the download.
+                    self.diagrams
+                        .borrow_mut()
+                        .downloads_failed(download_failure_reason(&err));
+                    self.download_error = Some(err);
+                }
             }
             ctx.request_repaint();
         }
@@ -1619,9 +1645,14 @@ impl App {
     }
 }
 
+/// Arm the frame that runs the debounced prefs write.
+fn arm_prefs_save(ctx: &egui::Context) {
+    ctx.request_repaint_after(crate::prefs::SAVE_DELAY);
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_prefs();
+        self.remember_position();
         if self.prefs_save.flush() {
             self.persist_prefs();
         }
@@ -1969,27 +2000,27 @@ impl eframe::App for App {
                 Action::Bottom => self.scroll_bottom = true,
                 Action::ZoomIn => {
                     self.zoom = (self.zoom * 1.1).min(3.0);
-                    self.save_prefs();
+                    self.save_prefs(ui.ctx());
                 }
                 Action::ZoomOut => {
                     self.zoom = (self.zoom / 1.1).max(0.5);
-                    self.save_prefs();
+                    self.save_prefs(ui.ctx());
                 }
                 Action::Fit => {
                     self.zoom = 1.0;
                     self.scroll_x = self.pad.map_or(0.0, |p| p.x);
-                    self.save_prefs();
+                    self.save_prefs(ui.ctx());
                 }
                 Action::ResetZoom => {
                     self.zoom = 1.0;
-                    self.save_prefs();
+                    self.save_prefs(ui.ctx());
                 }
                 Action::ToggleTheme => {
                     toggle_theme(ui.ctx(), &mut self.theme, &mut self.applied_theme);
-                    self.save_prefs();
+                    self.save_prefs(ui.ctx());
                 }
-                Action::NextFile => self.navigate(1),
-                Action::PrevFile => self.navigate(-1),
+                Action::NextFile => self.navigate(1, ui.ctx()),
+                Action::PrevFile => self.navigate(-1, ui.ctx()),
                 Action::OpenLink => self.open_hovered_link(ui.ctx()),
                 Action::JumpBack => {
                     if let Some(y) = self.jumps.take_back(self.scroll_y) {
@@ -2654,7 +2685,7 @@ mod tests {
     }
 
     mod repaint {
-        use super::super::size_changed_repaint;
+        use super::super::{arm_prefs_save, size_changed_repaint};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -2669,6 +2700,15 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             });
             (ctx, hits)
+        }
+
+        #[test]
+        fn a_saved_change_arms_the_debounced_write() {
+            // Without this the write waits for the next input event: the app is
+            // idle after one `+`/`t` press and `watch_tick` arms no timer.
+            let (ctx, hits) = counter();
+            arm_prefs_save(&ctx);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
         }
 
         #[test]
@@ -2789,6 +2829,16 @@ mod tests {
                 "a mermaid.js failure is not a chromium one: {js}"
             );
             assert!(js.contains("timeout"), "{js}");
+        }
+
+        #[test]
+        fn diagram_reason_names_the_part_that_failed() {
+            use super::super::download_failure_reason;
+            let chromium = download_failure_reason(&DownloadError::Chromium("404".into()));
+            assert!(chromium.contains("chromium"), "{chromium}");
+            let js = download_failure_reason(&DownloadError::MermaidJs("timeout".into()));
+            assert!(js.contains("mermaid.js"), "{js}");
+            assert!(!js.contains("chromium"), "{js}");
         }
     }
 
