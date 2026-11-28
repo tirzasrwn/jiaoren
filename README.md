@@ -52,6 +52,10 @@ jr --clean-cache --all    # also Chromium and cached fonts (~132 MB)
 Colors are [Catppuccin](https://catppuccin.com/palette/): Latte for the light
 theme, Macchiato for the dark theme. Window chrome and mermaid diagrams use the
 same palette; the viewer's theme wins over a diagram's frontmatter `theme:`.
+
+Text falls back to Noto Sans Hebrew, CJK and Arabic when the system has them.
+Emoji use the outline fonts only: epaint draws `glyf`/CFF outlines and never colour
+bitmap tables, so ZWJ and flag sequences can render split into their components.
 - A missing file, a directory, or a non-UTF-8 file prints a readable error to
   stderr and exits with status `2` (no window).
 - Clicking an `http(s)`/`mailto` link copies its URL and shows a `link copied`
@@ -81,6 +85,7 @@ Mermaid diagram labels still need `FiraCode Nerd Font` installed system-wide.
 | `u` | scroll up half a page |
 | `space` | scroll down a page |
 | `b` | scroll up a page |
+| `PageDown` / `PageUp` | same as `space` / `b`, repeating while held |
 | `gg` | jump to the start (top-left) |
 | `G` (shift+g) | jump to the end |
 | `+` / `=` | zoom in |

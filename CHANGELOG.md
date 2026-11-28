@@ -2,6 +2,38 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
+## 0.7.3 — 2026-11-28
+
+### Fixed
+
+- Heading anchors keep the visible text: an inline link or autolink no longer puts
+  its URL in the slug, and `#fragment` jumps resolve against the same slug.
+- `~~~three tildes~~~` stays literal instead of showing the tildes *and* a
+  strikethrough.
+- A bare `\r` now ends a line instead of merging the words around it.
+- A malformed table delimiter row (`| :-: | -:- |`) stays literal text; the
+  lenient library fallback no longer accepts it as a table.
+- HTML comments are stripped from every prose path: paragraphs, pipe paragraphs,
+  quoted text, list items, and the raw fallback for lists with an image or inline
+  HTML.
+- Sequence diagrams keep their quoted participant aliases (`"Service A (v2.1)"`),
+  including the ambiguous case, and the autonumber digits are readable on the
+  badge in both themes.
+- Hebrew text renders shaped instead of tofu: Noto Sans Hebrew is loaded as a
+  fallback next to Noto Sans CJK and Arabic.
+
+### Changed
+
+- Mermaid diagrams keep the viewer's palette; a frontmatter `theme:` is
+  documented as intentionally ignored.
+- `PageUp`/`PageDown` scroll a page like `space`/`b` and repeat while held; they
+  are inert while the search prompt is open. The key help lists them once.
+
+### Known limits
+
+- Emoji stay split: epaint draws vector outlines only, so colour bitmap (CBDT)
+  emoji fonts and ZWJ/flag sequences cannot render as a single glyph.
+
 ## 0.7.2 — 2026-11-28
 
 ### Fixed
