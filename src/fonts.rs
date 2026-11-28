@@ -41,6 +41,10 @@ pub const BOLD_FAMILY: &str = "FiraCode Bold";
 /// System fallbacks for scripts FiraCode lacks (CJK, Arabic, Hebrew). Loaded
 /// when present so proxied documents do not render tofu; missing files simply
 /// keep the egui defaults.
+///
+/// `NotoColorEmoji.ttf` is deliberately absent: it stores CBDT bitmaps and no
+/// `glyf` outlines, and epaint rasterizes outlines only, so loading it would
+/// make emoji invisible. egui's bundled NotoEmoji stays as the emoji fallback.
 const FALLBACK_FILES: &[&str] = &[
     "NotoSansCJK-Regular.ttc",
     "NotoSansArabic-Regular.ttf",
