@@ -864,6 +864,7 @@ mod modifier_guard {
             (Key::D, Modifiers::CTRL),
             (Key::H, Modifiers::CTRL),
             (Key::L, Modifiers::ALT),
+            (Key::K, Modifiers::ALT),
             (Key::Q, Modifiers::COMMAND),
         ] {
             assert_eq!(apply_key(&mut s, key, modifiers, now()), None, "{key:?}");

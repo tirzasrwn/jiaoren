@@ -114,6 +114,18 @@ fn size_changed_repaint(
     changed
 }
 
+/// Whether this frame's keys reach the document action path. The search prompt,
+/// the `?` help, the heading index and a diagram/image popup each own the
+/// keyboard while open, so a paging key must not scroll the document behind them.
+fn document_takes_keys(
+    popup_open: bool,
+    prompt_open: bool,
+    help_open: bool,
+    toc_open: bool,
+) -> bool {
+    !popup_open && !prompt_open && !help_open && !toc_open
+}
+
 /// Text styles scaled by the document zoom. Pure so the scaling can be tested
 /// without a window; the app caches the result by zoom and DPI.
 fn scaled_text_styles(
@@ -1765,7 +1777,7 @@ impl eframe::App for App {
             if ui.input(|i| overlay_theme_toggle(&i.events)) {
                 acts.push(Action::ToggleTheme);
             }
-        } else if !help_open && !toc_open {
+        } else if document_takes_keys(popup_open, prompt_open, help_open, toc_open) {
             // Once `/` opens the prompt in this batch, later keys are text for
             // the prompt, not viewer actions (`q`, `t`, `n`, …).
             let mut search_opened = false;
@@ -2324,6 +2336,51 @@ mod tests {
         }
     }
 
+    mod key_routing {
+        use super::super::{
+            apply_key_event, document_takes_keys, read_search_batch, Action, KeyState,
+        };
+        use egui::{Event, Key, Modifiers};
+
+        fn pressed(key: Key) -> Event {
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        #[test]
+        fn paging_keys_do_not_reach_the_document_while_the_prompt_is_open() {
+            let events = [pressed(Key::PageDown), pressed(Key::PageUp)];
+            // The prompt owns the frame: the routing `App::ui` uses keeps the
+            // document action path closed while it is open.
+            assert!(!document_takes_keys(false, true, false, false));
+            // The prompt's own reader turns paging keys into nothing: no edit,
+            // no confirmation, and no post-Enter handoff to `apply_key_event`.
+            let batch = read_search_batch(&events);
+            assert!(batch.edits.is_empty());
+            assert!(batch.after_enter.is_empty());
+            assert!(!batch.enter && !batch.cancel && !batch.copy);
+            // Control: with nothing open the same key still scrolls, so the
+            // assertions above are about the prompt and not dead code.
+            assert!(document_takes_keys(false, false, false, false));
+            let mut keys = KeyState::default();
+            assert_eq!(
+                apply_key_event(
+                    &mut keys,
+                    Key::PageDown,
+                    Modifiers::NONE,
+                    false,
+                    std::time::Instant::now()
+                ),
+                Some(Action::ScrollPages(1.0))
+            );
+        }
+    }
+
     mod reload_anchor {
         use super::super::{reading_anchor, ReadingAnchor};
 
@@ -2515,6 +2572,42 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             });
             (ctx, hits)
+        }
+
+        #[test]
+        fn unchanged_size_does_not_request_another_repaint() {
+            let (ctx, hits) = counter();
+            let mut last = None;
+            // The first pass only records the size.
+            assert!(!size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(800.0, 600.0)
+            ));
+            // A resize asks for exactly one pass to fill the new band...
+            assert!(size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(1024.0, 768.0)
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            // ...and two further passes at that same size ask for nothing. A
+            // missing comparison requests on both, the repaint spin this guards.
+            assert!(!size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(1024.0, 768.0)
+            ));
+            assert!(!size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(1024.0, 768.0)
+            ));
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "exactly one request across the two unchanged passes"
+            );
         }
 
         #[test]

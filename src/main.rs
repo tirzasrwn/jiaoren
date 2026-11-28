@@ -44,8 +44,8 @@ pub const KEYS_HELP: &str = "\
 j / ↓            scroll down one line
 k / ↑            scroll up one line
 d / u            scroll half a page down / up
-space / pgdn     scroll a page down
-b / pgup         scroll a page up
+space / b        scroll a page down / up
+pgdn / pgup      scroll a page down / up (same as space / b, repeats)
 gg / G           jump to the top / bottom
 h / l            pan left / right (shift+←/→ too)
 + / = / -        zoom in / out
