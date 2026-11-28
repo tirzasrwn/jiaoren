@@ -289,11 +289,16 @@ fn hash_image(canon: &str) -> String {
 /// to `-`, keep letters, digits, `-` and `_`; everything else is dropped. Inline
 /// markup contributes its text (a link its label, never its destination).
 pub fn slug(text: &str) -> String {
-    let visible: String = crate::justify::parse_inline(text)
-        .iter()
-        .map(|run| run.text.as_str())
-        .collect();
-    let visible = crate::justify::strip_html(&visible);
+    let mut visible = String::with_capacity(text.len());
+    for run in crate::justify::parse_inline(text) {
+        if run.kind.is_code() {
+            // A code span is visible text, so `<div>` must keep its letters
+            // instead of being mistaken for an HTML tag.
+            visible.push_str(&run.text);
+        } else {
+            visible.push_str(&strip_slug_html(&run.text));
+        }
+    }
     let mut out = String::with_capacity(visible.len());
     for c in visible.chars().flat_map(char::to_lowercase) {
         match c {
@@ -303,6 +308,62 @@ pub fn slug(text: &str) -> String {
         }
     }
     out
+}
+
+/// Drop raw HTML tags from one inline run, but keep autolinks such as
+/// `<https://example.com>` and `<mailto:a@b>`: they are visible text, not tags.
+fn strip_slug_html(s: &str) -> String {
+    if !s.contains('<') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if let Some(len) = slug_tag_len(rest) {
+            i += len;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Byte length of a real tag-like `<...>` at the start of `s`. Autolinks are
+/// rejected: their inner text carries `://` or starts with a URL scheme.
+fn slug_tag_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix('<')?;
+    let first = rest.chars().next()?;
+    if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
+        return None;
+    }
+    let end = rest.find('>')?;
+    if looks_like_autolink(&rest[..end]) {
+        return None;
+    }
+    Some(end + 2)
+}
+
+fn looks_like_autolink(inner: &str) -> bool {
+    if inner.contains("://") {
+        return true;
+    }
+    let Some(colon) = inner.find(':') else {
+        return false;
+    };
+    let scheme = &inner[..colon];
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 pub fn heading_id(level: u8, text: &str, occurrence: usize) -> String {
@@ -481,6 +542,65 @@ fn strip_html_comments(s: &str) -> String {
     out
 }
 
+/// Strip `<!-- … -->` comments from raw prose lines before the library sees
+/// them. Code spans keep their comments (via [`strip_html_comments`]); indented
+/// code (4+ columns or a leading tab) and fenced code are left byte-for-byte.
+/// Quote markers are preserved so a quote stays a quote.
+fn strip_prose_comments(lines: &[&str]) -> String {
+    let mut out = String::with_capacity(lines.iter().map(|l| l.len()).sum());
+    let mut fence: Option<(char, usize)> = None;
+    for line in lines {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let had_newline = body.len() != line.len();
+        let indented_line = body.starts_with('\t') || indent_columns(body) >= 4;
+        let content_start = if indented_line {
+            None
+        } else {
+            quote_content_start(body)
+        };
+        let content = match content_start {
+            Some(k) => &body[k..],
+            None => body,
+        };
+        let content_indented = content.starts_with('\t') || indent_columns(content) >= 4;
+        let trimmed = content.trim_start_matches([' ', '\t']);
+        if let Some((ch, len)) = fence {
+            out.push_str(body);
+            if is_close(content, ch, len) {
+                fence = None;
+            }
+        } else if indented_line || content_indented {
+            out.push_str(body);
+        } else if let Some((ch, len, _)) = open_fence(trimmed) {
+            out.push_str(body);
+            fence = Some((ch, len));
+        } else {
+            out.push_str(&body[..body.len() - content.len()]);
+            out.push_str(&strip_html_comments(content));
+        }
+        if had_newline {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Byte offset where a quote line's content starts (after leading whitespace
+/// and every `>` marker plus one optional space). `None` for a non-quote line.
+fn quote_content_start(s: &str) -> Option<usize> {
+    let mut i = s.len() - s.trim_start_matches([' ', '\t']).len();
+    if !s[i..].starts_with('>') {
+        return None;
+    }
+    while s[i..].starts_with('>') {
+        i += 1;
+        if s[i..].starts_with(' ') {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
 /// Strip control characters that would render as tofu and turn Unicode line/
 /// paragraph separators into spaces. Code fences keep their bytes verbatim.
 pub(crate) fn clean_text(s: &str) -> String {
@@ -655,41 +775,45 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         i = block_end;
                         continue;
                     }
-                    if let Some((block_end, run)) = quote_table_run(&lines, i) {
-                        let (run_start, run_end) = run.range();
-                        // Quote text before the table stays a quote; the table
-                        // renders at top level because the library's quote
-                        // layout clips the reading-column width.
-                        if run_start > i {
-                            push_verbatim_block(&mut out, &lines[i..run_start]);
-                        }
-                        match run {
-                            QuoteRun::Table { mut spec, .. } => {
-                                for c in &mut spec.header {
-                                    *c = table_cell(c, &refs, doc_dir);
-                                }
-                                for row in &mut spec.rows {
-                                    for c in row {
+                    if let Some((block_end, runs)) = quote_table_runs(&lines, i) {
+                        let mut pos = i;
+                        for run in runs {
+                            let (run_start, run_end) = run.range();
+                            // Quote text before the table stays a quote; the table
+                            // renders at top level because the library's quote
+                            // layout clips the reading-column width.
+                            if run_start > pos {
+                                push_verbatim_block(&mut out, &lines[pos..run_start]);
+                            }
+                            match run {
+                                QuoteRun::Table { mut spec, .. } => {
+                                    for c in &mut spec.header {
                                         *c = table_cell(c, &refs, doc_dir);
                                     }
+                                    for row in &mut spec.rows {
+                                        for c in row {
+                                            *c = table_cell(c, &refs, doc_dir);
+                                        }
+                                    }
+                                    let id = table_id(&spec);
+                                    tables.insert(id.clone(), spec);
+                                    if !out.is_empty() && !out.ends_with("\n\n") {
+                                        out.push('\n');
+                                    }
+                                    out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
                                 }
-                                let id = table_id(&spec);
-                                tables.insert(id.clone(), spec);
-                                if !out.is_empty() && !out.ends_with("\n\n") {
-                                    out.push('\n');
+                                // The same rejected-table rule as the top-level
+                                // path: a quote table with an invalid delimiter
+                                // row must not reach the library's lenient parser.
+                                // Emit the rows as an indented verbatim block.
+                                QuoteRun::Rejected { body, .. } => {
+                                    push_indented_block(&mut out, &body);
                                 }
-                                out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
                             }
-                            // The same rejected-table rule as the top-level path:
-                            // a quote table with an invalid delimiter row must not
-                            // reach the library's lenient table parser. Emit the
-                            // rows as an indented verbatim block.
-                            QuoteRun::Rejected { body, .. } => {
-                                push_indented_block(&mut out, &body);
-                            }
+                            pos = run_end;
                         }
-                        if run_end < block_end {
-                            push_verbatim_block(&mut out, &lines[run_end..block_end]);
+                        if pos < block_end {
+                            push_verbatim_block(&mut out, &lines[pos..block_end]);
                         }
                         i = block_end;
                         continue;
@@ -916,6 +1040,17 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             i = lazy_end;
                             continue;
                         }
+                        // Complex quote content still goes to the library, but as
+                        // one block: comments are stripped from its prose while
+                        // fenced and indented code inside it stay verbatim.
+                        let rewritten: Vec<String> = lines[i..lazy_end]
+                            .iter()
+                            .map(|l| rewrite_images(l, doc_dir))
+                            .collect();
+                        let block: Vec<&str> = rewritten.iter().map(String::as_str).collect();
+                        push_verbatim_block(&mut out, &block);
+                        i = lazy_end;
+                        continue;
                     }
                     if let Some((level, text)) = atx_heading(line) {
                         let text = expand_links(
@@ -943,7 +1078,8 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         i += 1;
                         continue;
                     }
-                    out.push_str(&rewrite_images(line, doc_dir));
+                    let raw = strip_prose_comments(&[line]);
+                    out.push_str(&rewrite_images(&raw, doc_dir));
                     i += 1;
                 }
             },
@@ -1001,9 +1137,7 @@ fn push_verbatim_block(out: &mut String, lines: &[&str]) {
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
-    for line in lines {
-        out.push_str(line);
-    }
+    out.push_str(&strip_prose_comments(lines));
     if !out.ends_with("\n\n") {
         out.push('\n');
     }
@@ -1102,11 +1236,13 @@ impl QuoteRun<'_> {
     }
 }
 
-/// Find the first table-shaped run inside the blockquote starting at `start`.
-/// A valid table wins; otherwise a run with a rejected delimiter row is
-/// returned so the caller can emit it verbatim instead of handing it to the
-/// lenient library (audit T-CM-061, T-HO-031).
-fn quote_table_run<'a>(lines: &[&'a str], start: usize) -> Option<(usize, QuoteRun<'a>)> {
+/// Find every table-shaped run inside the blockquote starting at `start`.
+/// Moving past a whole run after examining it keeps a rejected run's interior
+/// from being rescanned and promoted into a table. Valid runs are extracted;
+/// runs with a rejected delimiter row are returned so the caller can emit them
+/// verbatim instead of handing them to the lenient library (audit T-CM-061,
+/// T-HO-031).
+fn quote_table_runs<'a>(lines: &[&'a str], start: usize) -> Option<(usize, Vec<QuoteRun<'a>>)> {
     let mut block_end = start;
     while block_end < lines.len() && strip_quote(lines[block_end]).is_some() {
         block_end += 1;
@@ -1114,7 +1250,7 @@ fn quote_table_run<'a>(lines: &[&'a str], start: usize) -> Option<(usize, QuoteR
     if block_end == start {
         return None;
     }
-    let mut rejected: Option<QuoteRun<'a>> = None;
+    let mut runs = Vec::new();
     let mut line = start;
     while line < block_end {
         let Some(cell) = strip_quote(lines[line]) else {
@@ -1124,6 +1260,7 @@ fn quote_table_run<'a>(lines: &[&'a str], start: usize) -> Option<(usize, QuoteR
             line += 1;
             continue;
         }
+        let run_start = line;
         let mut run_end = line;
         let mut body = Vec::new();
         while run_end < block_end {
@@ -1137,36 +1274,31 @@ fn quote_table_run<'a>(lines: &[&'a str], start: usize) -> Option<(usize, QuoteR
             run_end += 1;
         }
         if let Some(spec) = parse_table_block(&body) {
-            return Some((
-                block_end,
-                QuoteRun::Table {
-                    run_start: line,
-                    run_end,
-                    spec,
-                },
-            ));
-        }
-        if rejected.is_none() && rejected_table_shape(&body) {
-            rejected = Some(QuoteRun::Rejected {
-                run_start: line,
+            runs.push(QuoteRun::Table {
+                run_start,
+                run_end,
+                spec,
+            });
+        } else if rejected_table_shape(&body) {
+            runs.push(QuoteRun::Rejected {
+                run_start,
                 run_end,
                 body,
             });
         }
-        line += 1;
+        // Advance past the whole run: a rejected delimiter row inside it must
+        // not be re-examined as the header of a later run.
+        line = run_end;
     }
-    rejected.map(|run| (block_end, run))
+    (!runs.is_empty()).then_some((block_end, runs))
 }
 
 /// True when a rejected block still has the shape of a GFM table: at least a
-/// header and a delimiter row with the same cell count whose cells hold only
-/// `-` and `:`. Empty cells count — an empty delimiter cell is invalid but the
-/// library may still accept it.
+/// header and a delimiter row whose cells hold only `-` and `:`. The cell count
+/// is deliberately ignored: a delimiter row with the wrong number of cells is
+/// still table-shaped and the lenient library may accept it. Empty cells count.
 fn rejected_table_shape(body: &[&str]) -> bool {
-    body.len() >= 2 && {
-        let cols = split_row(body[0]).len();
-        cols > 0 && looks_like_delimiter_row(body[1], cols)
-    }
+    body.len() >= 2 && looks_like_delimiter_row(body[1])
 }
 
 /// Run a table cell through the same prose pipeline as a paragraph: strip
@@ -1243,13 +1375,13 @@ fn split_row(line: &str) -> Vec<String> {
     cells
 }
 
-/// Whether `line` has the shape of a GFM delimiter row (only `-` and `:`
-/// cells, empty cells included) with `cols` cells, even if a cell is invalid
-/// like `-:-` or empty. Used to stop the library from accepting a table we
-/// rejected.
-fn looks_like_delimiter_row(line: &str, cols: usize) -> bool {
+/// Whether `line` has the shape of a GFM delimiter row: all cells hold only
+/// `-` and `:` (empty cells included), even if the cell count is wrong or a
+/// cell is invalid like `-:-`. Used to stop the library from accepting a table
+/// we rejected.
+fn looks_like_delimiter_row(line: &str) -> bool {
     let cells = split_row(line);
-    cells.len() == cols
+    !cells.is_empty()
         && cells
             .iter()
             .all(|c| c.chars().all(|ch| ch == '-' || ch == ':'))
@@ -1934,6 +2066,46 @@ mod tests {
             let spec = p.tables.values().next().expect("table");
             assert_eq!(spec.rows[0][0], "[r](https://example.com)");
         }
+
+        #[test]
+        fn malformed_run_after_a_valid_table_in_the_same_quote_is_verbatim() {
+            let p = prepare(
+                "> | a | b |\n> | - | - |\n> break\n> | c | d |\n> | :-: | -:- |\n",
+                std::path::Path::new("/tmp"),
+            );
+            assert_eq!(p.tables.len(), 1, "{:?}", p.markdown);
+            assert!(
+                !p.markdown.lines().any(|l| {
+                    let l = l.trim_start();
+                    l.starts_with('>') && l.contains("| :-: | -:- |")
+                }),
+                "the rejected quote run must not reach the library: {:?}",
+                p.markdown
+            );
+            assert!(
+                p.markdown.lines().any(|l| l.starts_with("    | c | d |")),
+                "the rejected quote run must become verbatim text: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn rejected_quote_run_is_not_rescanned_for_a_later_table() {
+            let p = prepare(
+                "> | a | b |\n> | :-: | -:- |\n> | c | d |\n> | e | f |\n> | --- | --- |\n> | g | h |\n",
+                std::path::Path::new("/tmp"),
+            );
+            assert!(
+                p.tables.is_empty(),
+                "a rejected run must not be rescanned: {:?}",
+                p.tables
+            );
+            assert!(
+                p.markdown.lines().any(|l| l.starts_with("    | e | f |")),
+                "every line of the rejected run stays verbatim: {:?}",
+                p.markdown
+            );
+        }
     }
 
     mod list_delimiters {
@@ -1964,6 +2136,15 @@ mod tests {
         fn anchor_slug_ignores_link_destination() {
             let text = "Heading with `code`, *emphasis*, [link](https://example.com) & <b>html</b> & \"quotes\"";
             assert_eq!(slug(text), "heading-with-code-emphasis-link--html--quotes");
+        }
+
+        #[test]
+        fn anchor_slug_keeps_autolinks_and_code_spans_visible() {
+            assert_eq!(
+                slug("See <https://example.com> now"),
+                "see-httpsexamplecom-now"
+            );
+            assert_eq!(slug("Using `<div>` tags"), "using-div-tags");
         }
     }
 
@@ -2413,6 +2594,20 @@ mod tests {
             assert!(
                 p.markdown.contains("<mdpara"),
                 "content after the quote must survive: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn delimiter_with_a_different_cell_count_is_not_a_table() {
+            let md = "| a | b |\n| --- | --- | --- |\n| 1 | 2 |\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(p.tables.is_empty(), "{:?}", p.tables);
+            assert!(
+                p.markdown
+                    .lines()
+                    .any(|l| l.starts_with("    | --- | --- | --- |")),
+                "a wrong-count delimiter row must not reach the library: {:?}",
                 p.markdown
             );
         }
@@ -2992,6 +3187,39 @@ mod tests {
                 p.code.values().any(|c| c.text.contains("<!-- in code -->")),
                 "fenced code keeps the comment: {:?}",
                 p.code
+            );
+        }
+
+        #[test]
+        fn html_comments_are_stripped_from_pipe_paragraphs_and_complex_quotes() {
+            let md = "> see a | pipe <!-- hidden -->\n\n\
+                      Use a | b syntax <!-- hidden --> here\n\n\
+                      > # Title <!-- heading -->\n\
+                      > - item <!-- list -->\n\n\
+                      > intro <!-- before -->\n\
+                      > | a | b |\n\
+                      > | - | - |\n\
+                      > outro <!-- after -->\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(
+                !p.markdown.contains("<!--"),
+                "every raw prose path must strip comments: {:?}",
+                p.markdown
+            );
+        }
+
+        #[test]
+        fn code_comments_survive_pipe_prose_and_quoted_fences() {
+            let md = "Use a | `<!-- kept -->` syntax\n\n\
+                      > # Title\n\
+                      > ```\n\
+                      > <!-- fenced -->\n\
+                      > ```\n";
+            let p = prepare(md, Path::new("/d"));
+            assert!(
+                p.markdown.matches("<!--").count() == 2,
+                "inline code and fenced code keep their comments: {:?}",
+                p.markdown
             );
         }
 
