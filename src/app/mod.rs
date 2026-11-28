@@ -2230,6 +2230,18 @@ mod tests {
         }
 
         #[test]
+        fn page_keys_are_inert_while_the_prompt_is_open() {
+            // The prompt owns the keyboard: paging keys are not text, not edits
+            // and not viewer actions, so a held Page_Down cannot scroll behind it.
+            let batch = read_search_batch(&[pressed(Key::PageDown), pressed(Key::PageUp)]);
+            assert!(batch.edits.is_empty());
+            assert!(!batch.enter);
+            assert!(!batch.cancel);
+            assert!(!batch.copy);
+            assert!(batch.after_enter.is_empty());
+        }
+
+        #[test]
         fn paste_is_single_line_and_strips_controls() {
             assert_eq!(sanitize_paste("a\r\nb\tc"), "abc");
             let batch = read_search_batch(&[Event::Paste("a\r\nb\tc".into())]);
