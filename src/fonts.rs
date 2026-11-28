@@ -38,13 +38,20 @@ const BOLD: &str = "FiraCodeNerdFont-Bold";
 /// is only used for missing glyphs, so bold text needs its own family.
 pub const BOLD_FAMILY: &str = "FiraCode Bold";
 
-/// System fallbacks for scripts FiraCode lacks (CJK, Arabic). Loaded when
-/// present so proxied documents do not render tofu; missing files simply keep
-/// the egui defaults.
+/// System fallbacks for scripts FiraCode lacks (CJK, Arabic, Hebrew); missing
+/// files just keep the egui defaults. These are Regular faces only, matching
+/// the CJK/Arabic precedent: bold runs reuse them, so Hebrew bold is not a
+/// separate weight.
+///
+/// Colour/bitmap emoji fonts (CBDT/CBLC, sbix) cannot go here: epaint draws
+/// vector outlines (`glyf`/CFF) only, never bitmap glyph tables. Emoji ZWJ and flag sequences therefore stay split into
+/// their components; making them one glyph needs a raster-image fallback path
+/// in the renderer, not another font file.
 const FALLBACK_FILES: &[&str] = &[
     "NotoSansCJK-Regular.ttc",
     "NotoSansArabic-Regular.ttf",
     "NotoNaskhArabic-Regular.ttf",
+    "NotoSansHebrew-Regular.ttf",
 ];
 const FALLBACK_DIRS: &[&str] = &[
     "/usr/share/fonts/opentype/noto",
@@ -265,8 +272,9 @@ fn defs_from_faces(regular: Vec<u8>, bold: Option<Vec<u8>>) -> egui::FontDefinit
             .insert(BOLD.to_owned(), Arc::new(egui::FontData::from_owned(b)));
         bold_family.push(BOLD.to_owned());
     }
-    // Script fallbacks (CJK, Arabic) sit after FiraCode so missing glyphs
-    // resolve instead of rendering tofu; absent files keep egui's defaults.
+    // Script fallbacks (CJK, Arabic, Hebrew) sit after FiraCode so missing
+    // glyphs resolve instead of rendering tofu; absent files keep egui's
+    // defaults.
     let mut fallbacks: Vec<String> = Vec::new();
     for file in FALLBACK_FILES {
         let Some(path) = FALLBACK_DIRS
@@ -399,6 +407,37 @@ mod tests {
                 proportional.iter().any(|name| name.contains("Arabic")),
                 "Arabic fallback missing: {proportional:?}"
             );
+        }
+
+        #[test]
+        #[ignore = "needs local FiraCode Nerd Font + Noto Sans Hebrew installed"]
+        fn fallbacks_cover_hebrew() {
+            let defs = fallback().expect("font installed");
+            // Hebrew must sit after the Latin face, or egui would render Latin
+            // through Noto Sans Hebrew; position also proves it is a fallback
+            // rather than a primary.
+            let families = [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name(BOLD_FAMILY.into()),
+            ];
+            for family in families {
+                let names = &defs.families[&family];
+                let hebrew = names
+                    .iter()
+                    .position(|name| name.contains("Hebrew"))
+                    .unwrap_or_else(|| {
+                        panic!("Hebrew fallback missing from {family:?}: {names:?}")
+                    });
+                let latin = names
+                    .iter()
+                    .position(|name| name.starts_with("FiraCode"))
+                    .unwrap_or_else(|| panic!("Latin face missing from {family:?}: {names:?}"));
+                assert!(
+                    hebrew > latin,
+                    "Hebrew fallback must follow the Latin face in {family:?}: {names:?}"
+                );
+            }
         }
 
         #[test]
