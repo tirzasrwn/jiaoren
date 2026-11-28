@@ -83,6 +83,37 @@ fn apply_theme(ctx: &egui::Context, theme: Theme) {
     ctx.set_visuals(visuals);
 }
 
+/// Flip the theme and apply it in this same frame, then ask for the pass that
+/// rebuilds egui's styles and the diagram textures. Without the request the
+/// new theme lands only on the next input event, so the frame after `t` is
+/// blank or stale.
+fn toggle_theme(ctx: &egui::Context, theme: &mut Theme, applied: &mut Option<Theme>) {
+    *theme = match *theme {
+        Theme::Light => Theme::Dark,
+        Theme::Dark => Theme::Light,
+    };
+    apply_theme(ctx, *theme);
+    *applied = Some(*theme);
+    ctx.request_repaint();
+}
+
+/// Track the root window size and request a repaint when it changes, so the
+/// band a resize exposed is drawn on the next pass instead of waiting for a
+/// later event. The first frame only records the size, so an idle window
+/// requests nothing.
+fn size_changed_repaint(
+    ctx: &egui::Context,
+    last: &mut Option<egui::Vec2>,
+    size: egui::Vec2,
+) -> bool {
+    let changed = last.is_some_and(|prev| prev != size);
+    if changed {
+        ctx.request_repaint();
+    }
+    *last = Some(size);
+    changed
+}
+
 /// Text styles scaled by the document zoom. Pure so the scaling can be tested
 /// without a window; the app caches the result by zoom and DPI.
 fn scaled_text_styles(
@@ -649,6 +680,8 @@ pub(crate) struct App {
     pad: Option<egui::Vec2>,
     /// Viewport width from the last frame, so a resize can re-home the column.
     last_view_w: Option<f32>,
+    /// Root window size from the last frame, so a resize asks for a repaint.
+    last_view_size: Option<egui::Vec2>,
     /// Set by `G`: jump to the bottom once the next layout reveals `max_y`.
     scroll_bottom: bool,
     applied_theme: Option<Theme>,
@@ -887,6 +920,7 @@ impl App {
             jump_to: None,
             pad: None,
             last_view_w: None,
+            last_view_size: None,
             scroll_bottom: false,
             applied_theme: Some(theme),
             styles_key: None,
@@ -1198,10 +1232,7 @@ impl App {
         });
         let mut changed = false;
         if theme_toggle {
-            self.theme = match self.theme {
-                Theme::Light => Theme::Dark,
-                Theme::Dark => Theme::Light,
-            };
+            toggle_theme(ui.ctx(), &mut self.theme, &mut self.applied_theme);
             changed = true;
         }
         if close {
@@ -1545,6 +1576,9 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A resize exposes a band egui may leave black until some later event.
+        // Record the root size and, on a change, ask for the pass that fills it.
+        size_changed_repaint(ui.ctx(), &mut self.last_view_size, ui.available_size());
         // A link clicked last frame asked for a heading anchor.
         if let Some(slug) = ui
             .ctx()
@@ -1837,10 +1871,7 @@ impl eframe::App for App {
                     self.save_prefs();
                 }
                 Action::ToggleTheme => {
-                    self.theme = match self.theme {
-                        Theme::Light => Theme::Dark,
-                        Theme::Dark => Theme::Light,
-                    };
+                    toggle_theme(ui.ctx(), &mut self.theme, &mut self.applied_theme);
                     self.save_prefs();
                 }
                 Action::NextFile => self.navigate(1),
@@ -2401,7 +2432,7 @@ mod tests {
     }
 
     mod theme {
-        use super::super::{apply_theme, overlay_theme_toggle, Theme};
+        use super::super::{apply_theme, overlay_theme_toggle, toggle_theme, Theme};
         use egui::{Event, Key, Modifiers};
 
         fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -2423,6 +2454,28 @@ mod tests {
         }
 
         #[test]
+        fn theme_switch_requests_a_repaint() {
+            let ctx = egui::Context::default();
+            let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = std::sync::Arc::clone(&hits);
+            ctx.set_request_repaint_callback(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut theme = Theme::Light;
+            let mut applied = Some(theme);
+            apply_theme(&ctx, theme);
+            // `apply_theme` alone schedules nothing; the switch is what asks for
+            // the frame that rebuilds styles and diagram textures.
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+            toggle_theme(&ctx, &mut theme, &mut applied);
+            // The switch is applied in this frame, not on a later input event.
+            assert_eq!(theme, Theme::Dark);
+            assert_eq!(applied, Some(Theme::Dark));
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[test]
         fn applying_theme_updates_active_visuals() {
             let ctx = egui::Context::default();
             apply_theme(&ctx, Theme::Light);
@@ -2431,6 +2484,52 @@ mod tests {
             apply_theme(&ctx, Theme::Dark);
             assert_eq!(ctx.theme(), egui::Theme::Dark);
             assert!(ctx.global_style().visuals.dark_mode);
+        }
+    }
+
+    mod repaint {
+        use super::super::size_changed_repaint;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// Counts the repaint requests egui receives. A fresh context has a
+        /// pending startup repaint, so `has_requested_repaint` cannot tell ours
+        /// apart; the callback fires only for a real new request.
+        fn counter() -> (egui::Context, Arc<AtomicUsize>) {
+            let ctx = egui::Context::default();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&hits);
+            ctx.set_request_repaint_callback(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            (ctx, hits)
+        }
+
+        #[test]
+        fn resize_requests_a_repaint() {
+            let (ctx, hits) = counter();
+            let mut last = None;
+            // The first frame only records the size: no repaint loop.
+            assert!(!size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(800.0, 600.0)
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            // An unchanged size stays idle.
+            assert!(!size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(800.0, 600.0)
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            // A grow (or shrink) asks for the pass that fills the new area.
+            assert!(size_changed_repaint(
+                &ctx,
+                &mut last,
+                egui::vec2(1500.0, 950.0)
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
         }
     }
 
