@@ -450,13 +450,23 @@ pub fn is_paragraph_start(line: &str) -> bool {
 }
 
 fn is_thematic_break(t: &str) -> bool {
-    let marks: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
-    match marks.first() {
-        Some(&m) if matches!(m, '-' | '*' | '_') => {
-            marks.len() >= 3 && marks.iter().all(|&c| c == m)
-        }
-        _ => false,
+    let mut marks = t.chars().filter(|c| !c.is_whitespace());
+    let Some(m) = marks.next() else {
+        return false;
+    };
+    if !matches!(m, '-' | '*' | '_') {
+        return false;
     }
+    // Three or more of one marker and nothing else; no buffer needed since the
+    // predicate is checked as the chars arrive.
+    let mut extra = 0usize;
+    for c in marks {
+        if c != m {
+            return false;
+        }
+        extra += 1;
+    }
+    extra >= 2
 }
 
 /// Emit a placeholder as its own HTML block: blank line first, blank line after.
@@ -1403,7 +1413,11 @@ fn split_row(line: &str) -> Vec<String> {
         }
     }
     cells.push(cur.trim().to_string());
-    cells.iter_mut().for_each(|c| *c = c.replace("\\|", "|"));
+    for c in &mut cells {
+        if c.contains("\\|") {
+            *c = c.replace("\\|", "|");
+        }
+    }
     cells
 }
 
@@ -1417,6 +1431,29 @@ fn looks_like_delimiter_row(line: &str) -> bool {
         && cells
             .iter()
             .all(|c| c.chars().all(|ch| ch == '-' || ch == ':'))
+}
+
+/// True when `line` reads as a delimiter row: at least two cells, each made only
+/// of `-` and `:` (`is_delim_cell`). Allocation-free counterpart of
+/// `split_row(line)` + `all(is_delim_cell)`, for the per-line boundary scan.
+/// An escaped `\|` de-unescapes to a `|`, which is never a delimiter char, so
+/// treating every `|` as a separator cannot flip the verdict.
+fn is_delimiter_row_shape(line: &str) -> bool {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_suffix('|') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_prefix('|') {
+        s = rest;
+    }
+    let mut cells = 0usize;
+    for cell in s.split('|') {
+        cells += 1;
+        if !is_delim_cell(cell.trim()) {
+            return false;
+        }
+    }
+    cells > 1
 }
 
 fn is_delim_cell(c: &str) -> bool {
@@ -1705,8 +1742,7 @@ fn is_block_boundary(line: &str) -> bool {
         // table, not a bullet, and `**bold**` / `*italic*` are inline markup.
         // A real list marker needs whitespace (or end of line) after it.
         Some(b'-') | Some(b'+') | Some(b'*') => {
-            let cells = split_row(t);
-            if cells.len() > 1 && cells.iter().all(|c| is_delim_cell(c)) {
+            if is_delimiter_row_shape(t) {
                 return false;
             }
             let rest = &t[1..];
@@ -2298,17 +2334,20 @@ fn rewrite_images(rest: &str, doc_dir: &Path) -> String {
             || target.starts_with('#')
             || target.starts_with("data:")
             || target.contains("://");
-        let full = doc_dir.join(target);
         if skip {
             // Remote/data/absolute images are never fetched. Show the alt text
             // instead of an image placeholder with no label.
             out.push_str(alt);
-        } else if doc_dir.is_dir() && !full.exists() {
-            // A missing local file in a real document cannot be drawn either;
-            // the library would paint only a warning glyph. Keep the alt text.
-            out.push_str(alt);
         } else {
-            out.push_str(&format!("![{alt}]({})", file_uri(&full)));
+            let full = doc_dir.join(target);
+            if doc_dir.is_dir() && !full.exists() {
+                // A missing local file in a real document cannot be drawn
+                // either; the library would paint only a warning glyph. Keep
+                // the alt text.
+                out.push_str(alt);
+            } else {
+                out.push_str(&format!("![{alt}]({})", file_uri(&full)));
+            }
         }
         i += mid + 2 + end;
     }
@@ -2985,6 +3024,30 @@ mod tests {
                 assert!(
                     !is_delim_cell(cell),
                     "{cell:?} must not parse as a delimiter cell"
+                );
+            }
+        }
+
+        #[test]
+        fn is_delimiter_row_shape_agrees_with_split_row_and_is_delim_cell() {
+            for line in [
+                "--- | ---",
+                "| --- | --- |",
+                "| :-: | -:- |",
+                "-:- | :-:",
+                "---",
+                "- | x",
+                "| --- |",
+                "--- \\| ---",
+                ":--: | --",
+                "",
+            ] {
+                let cells = split_row(line);
+                let expected = cells.len() > 1 && cells.iter().all(|c| is_delim_cell(c));
+                assert_eq!(
+                    is_delimiter_row_shape(line),
+                    expected,
+                    "{line:?} splits into {cells:?}"
                 );
             }
         }
