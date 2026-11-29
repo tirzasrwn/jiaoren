@@ -2,6 +2,59 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
+## 0.7.6 — 2026-11-29
+
+### Fixed
+
+- An angle autolink at the start of a line (`<https://example.com>`,
+  `<mailto:me@example.com>`) is paragraph text again instead of a raw HTML block
+  that swallowed the URL.
+- A paragraph whose first line starts with inline HTML (`<b>…`), 1–3 spaces,
+  `#nospace` or an interior `|` stays one paragraph instead of splitting in two.
+- Unterminated `<!--` runs and long `<`/`&#` runs parse in linear time; the same
+  flood used to cost minutes on a 1 MB document (quadratic re-scan).
+- Inline markup inside a link label renders as format, not literal markers:
+  `[**bold**](url)` is bold, `~~a [b](u)~~` is struck, not `**bold**` text.
+- `` ` a ` `` drops one edge space like CommonMark; an autolink after `(`,
+  `*`, `_`, `~` links; a reference title on the line after the destination is
+  consumed; `<my file.md>` destinations keep their brackets while `a>b`
+  destinations stay bare.
+- The legacy `state.toml` migration reads only a regular file of bounded size,
+  so a FIFO or a device symlink there can no longer hang startup or allocate
+  until the process is killed.
+- The state directory and database are owner-only (`0700`/`0600`): the recent
+  document list is no longer world-readable.
+- Saved positions survive a document path that is not valid UTF-8, two windows
+  no longer erase each other's positions, and a corrupt non-finite offset is
+  dropped instead of being restored and re-saved forever.
+- Rebuilding the cache index runs in one transaction (a warm cache of a few
+  thousand SVGs no longer freezes the window at startup).
+- A read error while verifying the cached mermaid.js keeps the good copy
+  instead of deleting it; the Chromium scratch page URL is escaped, so a `#` or
+  `?` in the cache path no longer produces permanently cached render errors.
+- Duplicate heading anchors are numbered in constant time per heading instead of
+  re-probing every earlier suffix on every frame (a document with thousands of
+  repeated headings used to freeze the viewport at ~2.5 s/frame).
+- The image zoom overlay is clamped to the same GPU texture limits as diagrams,
+  instead of requesting a 9000×4500 upload for a large image at high zoom.
+- A diagram download worker that dies without a verdict shows an error instead
+  of "preparing diagrams…" forever; a failed raster no longer jumps the scroll
+  when the same diagram later succeeds; a file switch starts with an empty jump
+  history.
+- A non-UTF-8 argument exits with the documented status 2 and a readable error
+  instead of panicking (status 101); `--` ends option parsing, so a file whose
+  name starts with `-` can be opened.
+- `jr --version` names the browser that will actually run (override, system or
+  managed) and no longer claims an unusable override; the light theme's Mermaid
+  note text is readable (5.17:1, was 2.31:1); Noto CJK/Arabic/Hebrew fallbacks
+  are registered even before a FiraCode face exists.
+
+### Changed
+
+- README: entity decoding and the development gate now match the code (common
+  named entities and numeric references decode; `--all-features` and the
+  Chromium-only `--ignored` note are gone).
+
 ## 0.7.5 — 2026-11-29
 
 ### Fixed
