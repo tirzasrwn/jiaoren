@@ -144,7 +144,7 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
             if let Some((start, end, used)) = code_span_at(rest) {
                 flush_text(&mut runs, &mut text);
                 runs.push(Run {
-                    text: rest[start..end].to_string(),
+                    text: strip_code_span_edge_spaces(&rest[start..end]).to_string(),
                     kind: RunKind::Code,
                 });
                 i += used;
@@ -158,10 +158,21 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
         if c == '[' {
             if let Some((label, url, len)) = parse_link(rest) {
                 flush_text(&mut runs, &mut text);
-                runs.push(Run {
-                    text: unescape(label),
-                    kind: RunKind::Link(url),
-                });
+                // The label is inline content, not literal text (audit P-05).
+                let inner = parse_inline_at(label, depth + 1);
+                if inner.is_empty() {
+                    // An empty label still owns a link run: the table CSV path
+                    // uses the empty-link-after-`!` shape to drop an image bang.
+                    runs.push(Run {
+                        text: String::new(),
+                        kind: RunKind::Link(url),
+                    });
+                } else {
+                    runs.extend(inner.into_iter().map(|r| Run {
+                        kind: combine(&RunKind::Link(Rc::clone(&url)), r.kind),
+                        ..r
+                    }));
+                }
                 i += len;
                 continue;
             }
@@ -227,13 +238,15 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
         }
 
         if let Some(after) = rest.strip_prefix("~~") {
-            if delimiter_can_open(md, i, 2, '~') {
+            if depth < MAX_INLINE_DEPTH && delimiter_can_open(md, i, 2, '~') {
                 if let Some(end) = find_marker(after, "~~", '~') {
                     flush_text(&mut runs, &mut text);
-                    runs.push(Run {
-                        text: unescape(&after[..end]),
-                        kind: RunKind::Strike,
-                    });
+                    // The struck text is inline content too (audit P-05).
+                    let inner = parse_inline_at(&after[..end], depth + 1);
+                    runs.extend(inner.into_iter().map(|r| Run {
+                        kind: combine(&RunKind::Strike, r.kind),
+                        ..r
+                    }));
                     i += end + 4;
                     continue;
                 }
@@ -561,27 +574,24 @@ pub(crate) fn link_inner(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c == '\\' {
-            if let Some(next) = it.next() {
-                out.push(next);
-            } else {
-                out.push('\\');
-            }
-        } else {
-            out.push(c);
-        }
+/// CommonMark strips one space from each end of a code span's interior when both
+/// ends are spaces and the interior is not all spaces (audit P-07).
+fn strip_code_span_edge_spaces(s: &str) -> &str {
+    if s.len() > 1 && s.starts_with(' ') && s.ends_with(' ') && !s.chars().all(|c| c == ' ') {
+        &s[1..s.len() - 1]
+    } else {
+        s
     }
-    out
 }
 
 /// Apply an outer emphasis kind to an inner run. Text becomes the outer style;
-/// bold+italic collapses to `BoldItalic`; code and links keep their own kind.
+/// bold+italic collapses to `BoldItalic`; code and links keep their own kind. A
+/// link outside keeps its target (the label is the link, its inner style is
+/// secondary); struck text keeps the strike unless it is a link or code span.
 fn combine(outer: &RunKind, inner: RunKind) -> RunKind {
     match (outer, inner) {
+        (RunKind::Link(url), _) => RunKind::Link(Rc::clone(url)),
+        (RunKind::Strike, RunKind::Text) => RunKind::Strike,
         (RunKind::Bold, RunKind::Text) => RunKind::Bold,
         (RunKind::Bold, RunKind::Code) | (RunKind::BoldItalic, RunKind::Code) => RunKind::BoldCode,
         (RunKind::Bold, RunKind::Italic) | (RunKind::Italic, RunKind::Bold) => RunKind::BoldItalic,
@@ -2136,6 +2146,38 @@ mod tests {
                 elapsed < Duration::from_secs(2),
                 "decode_entity rescanned the tail per `&#`: {elapsed:?}"
             );
+        }
+
+        #[test]
+        fn link_label_inline_markup_is_visible() {
+            let runs = parse_inline("[**b**](u)");
+            let visible: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(visible, "b");
+            assert!(
+                runs.iter().all(|r| matches!(r.kind, RunKind::Link(_))),
+                "{runs:?}"
+            );
+
+            assert_eq!(joined("[a *i* b](https://x.test)"), "a i b");
+
+            // A link inside strikethrough keeps its label as a link.
+            let runs = parse_inline("~~a [b](u)~~");
+            let visible: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(visible, "a b");
+            assert!(
+                runs.iter()
+                    .any(|r| r.kind == RunKind::Link("u".into()) && r.text == "b"),
+                "{runs:?}"
+            );
+        }
+
+        #[test]
+        fn code_span_strips_one_edge_space() {
+            assert_eq!(joined("` a `"), "a");
+            assert_eq!(joined("`  a  `"), " a ");
+            assert_eq!(joined("`a `"), "a ");
+            assert_eq!(joined("` a`"), " a");
+            assert_eq!(joined("`  `"), "  ");
         }
 
         #[test]
