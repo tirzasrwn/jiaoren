@@ -266,6 +266,29 @@ fn download_face(
     install_face(dir, &tmp, &dest)
 }
 
+/// Read the Noto fallback faces found under `dirs` into `defs`, returning their
+/// family names in load order. Missing or unreadable files are skipped.
+fn add_fallbacks(defs: &mut egui::FontDefinitions, dirs: &[&str]) -> Vec<String> {
+    let mut fallbacks = Vec::new();
+    for file in FALLBACK_FILES {
+        let Some(path) = dirs
+            .iter()
+            .map(|dir| Path::new(dir).join(file))
+            .find(|path| path.is_file())
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let name = file.trim_end_matches(".ttc").trim_end_matches(".ttf");
+        defs.font_data
+            .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        fallbacks.push(name.to_owned());
+    }
+    fallbacks
+}
+
 /// Build [`egui::FontDefinitions`] from already-read face bytes.
 fn defs_from_faces(regular: Vec<u8>, bold: Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
@@ -287,23 +310,7 @@ fn defs_from_faces(regular: Vec<u8>, bold: Option<Vec<u8>>) -> egui::FontDefinit
     // Script fallbacks (CJK, Arabic, Hebrew) sit after FiraCode so missing
     // glyphs resolve instead of rendering tofu; absent files keep egui's
     // defaults.
-    let mut fallbacks: Vec<String> = Vec::new();
-    for file in FALLBACK_FILES {
-        let Some(path) = FALLBACK_DIRS
-            .iter()
-            .map(|dir| Path::new(dir).join(file))
-            .find(|path| path.is_file())
-        else {
-            continue;
-        };
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let name = file.trim_end_matches(".ttc").trim_end_matches(".ttf");
-        defs.font_data
-            .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-        fallbacks.push(name.to_owned());
-    }
+    let fallbacks = add_fallbacks(&mut defs, FALLBACK_DIRS);
     bold_family.push(REGULAR.to_owned());
     bold_family.extend(fallbacks.iter().cloned());
     bold_family.extend(
@@ -343,12 +350,26 @@ fn read_face(path: &Path) -> Option<Vec<u8>> {
 
 /// Definitions that always bind the bold family, for the first run before a
 /// `FiraCode` face exists: the bold family lists egui's default proportional
-/// fonts, so a `**strong**` run renders instead of panicking.
+/// fonts, so a `**strong**` run renders instead of panicking. Script fallbacks
+/// are added too, so CJK/Arabic/Hebrew stay readable while the font download
+/// runs (or after it failed) on a system that has them.
 pub fn placeholder_defs() -> egui::FontDefinitions {
+    placeholder_defs_from(FALLBACK_DIRS)
+}
+
+fn placeholder_defs_from(dirs: &[&str]) -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
-    let fallback = defs.families[&egui::FontFamily::Proportional].clone();
+    let fallbacks = add_fallbacks(&mut defs, dirs);
+    let mut bold = defs.families[&egui::FontFamily::Proportional].clone();
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        defs.families
+            .entry(family)
+            .or_default()
+            .extend(fallbacks.iter().cloned());
+    }
+    bold.extend(fallbacks);
     defs.families
-        .insert(egui::FontFamily::Name(BOLD_FAMILY.into()), fallback);
+        .insert(egui::FontFamily::Name(BOLD_FAMILY.into()), bold);
     defs
 }
 
@@ -525,6 +546,26 @@ mod tests {
         #[test]
         fn missing_files_return_none_instead_of_panicking() {
             assert!(load_from_dir(std::path::Path::new("/nonexistent/fonts")).is_none());
+        }
+
+        #[test]
+        fn placeholder_defs_register_system_fallbacks() {
+            let dir = temp_dir("placeholder-fallback");
+            std::fs::write(dir.join("NotoSansCJK-Regular.ttc"), fake_face()).unwrap();
+            let defs = placeholder_defs_from(&[dir.to_str().unwrap()]);
+            for family in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name(BOLD_FAMILY.into()),
+            ] {
+                let names = &defs.families[&family];
+                assert!(
+                    names.iter().any(|name| name == "NotoSansCJK-Regular"),
+                    "{family:?} lacks the CJK fallback: {names:?}"
+                );
+            }
+            assert!(defs.font_data.contains_key("NotoSansCJK-Regular"));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

@@ -859,7 +859,7 @@ const CHROMIUM_NAMES: [&str; 4] = [
 ];
 
 /// Path of the managed binary inside jiaoren's cache directory.
-fn managed_chromium_path(cache_dir: &Path) -> PathBuf {
+pub(crate) fn managed_chromium_path(cache_dir: &Path) -> PathBuf {
     cache_dir
         .join("chromium")
         .join(MANAGED_VERSION)

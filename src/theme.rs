@@ -193,9 +193,9 @@ fn mermaid_vars(p: &Palette) -> String {
         ("signalTextColor", p.text),
         ("labelBoxBkgColor", p.surface0),
         ("labelBoxBorderColor", p.overlay1),
-        ("noteBkgColor", p.yellow),
-        ("noteTextColor", p.base),
-        ("noteBorderColor", p.yellow),
+        ("noteBkgColor", p.surface0),
+        ("noteTextColor", p.text),
+        ("noteBorderColor", p.overlay1),
         ("sequenceNumberColor", p.base),
     ]
     .map(|(key, colour)| format!("{key}:\"{}\"", colour.to_hex()))
@@ -281,6 +281,20 @@ mod tests {
         }
 
         #[test]
+        fn note_text_is_readable_on_its_background() {
+            for theme in [Theme::Light, Theme::Dark] {
+                let vars = mermaid_variables(theme);
+                let text = variable(vars, "noteTextColor").expect("noteTextColor is set");
+                let background = variable(vars, "noteBkgColor").expect("noteBkgColor is set");
+                let ratio = contrast(text, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme:?}: note text {text} on {background} is {ratio:.2}:1"
+                );
+            }
+        }
+
+        #[test]
         fn mermaid_variables_use_their_palette_and_differ() {
             let l = mermaid_variables(Theme::Light);
             let d = mermaid_variables(Theme::Dark);
@@ -316,9 +330,9 @@ mod tests {
                 ("signalTextColor", p.text),
                 ("labelBoxBkgColor", p.surface0),
                 ("labelBoxBorderColor", p.overlay1),
-                ("noteBkgColor", p.yellow),
-                ("noteTextColor", p.base),
-                ("noteBorderColor", p.yellow),
+                ("noteBkgColor", p.surface0),
+                ("noteTextColor", p.text),
+                ("noteBorderColor", p.overlay1),
                 ("sequenceNumberColor", p.base),
             ]
             .iter()

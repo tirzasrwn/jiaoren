@@ -22,6 +22,7 @@ pub(crate) mod testenv {
     pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Parsed command-line options.
@@ -98,46 +99,73 @@ Keys: jr --keys, or press ? in the viewer."
 /// One-line-per-component version output for `jr --version`.
 #[must_use]
 pub fn version_text() -> String {
-    // The managed build is the default; an explicit JIAOREN_CHROMIUM override
-    // is what actually runs, so report the override as well.
-    let chromium = std::env::var("JIAOREN_CHROMIUM").map_or_else(
-        |_| format!("{} (managed)", mermaid::MANAGED_VERSION),
-        |path| format!("{} (override: {path})", mermaid::MANAGED_VERSION),
-    );
+    let cache_root = mermaid::cache_root();
+    // Report what `find_chromium` will actually run: an executable override, a
+    // browser on PATH, or the managed install. A non-executable override is
+    // ignored, with the same warning the viewer prints.
+    let chromium = match mermaid::find_chromium(&cache_root) {
+        None => format!("{} (not found)", mermaid::MANAGED_VERSION),
+        Some(path) if path == mermaid::managed_chromium_path(&cache_root) => {
+            format!("{} (managed)", mermaid::MANAGED_VERSION)
+        }
+        Some(path) => {
+            let override_path = std::env::var_os("JIAOREN_CHROMIUM").map(PathBuf::from);
+            if override_path.as_deref() == Some(path.as_path()) {
+                format!(
+                    "{} (override: {})",
+                    mermaid::MANAGED_VERSION,
+                    path.display()
+                )
+            } else {
+                format!("{} (system: {})", mermaid::MANAGED_VERSION, path.display())
+            }
+        }
+    };
     format!(
         "{} {}\nmermaid {}\nchromium {}\nfont {}",
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
         mermaid::MERMAID_VERSION,
         chromium,
-        fonts::version_line(&mermaid::cache_root())
+        fonts::version_line(&cache_root)
     )
 }
 
 /// Parse the command line. `--help` and `--version` win over other arguments.
+/// `--` ends option processing: every later argument is a path, even one that
+/// looks like a flag.
 ///
 /// # Errors
 ///
 /// Returns the usage message the caller prints before exiting with status 2
-/// when the arguments name no file, name two files, or combine a mode flag
-/// (`--keys`, `--clean-cache`) with anything it does not accept.
-pub fn parse_args(args: &[String]) -> Result<Command, String> {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+/// when the arguments name no file, name two files, combine a mode flag
+/// (`--keys`, `--clean-cache`) with anything it does not accept, or use a
+/// non-UTF-8 flag.
+pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
+    let (flags, paths) = match args.iter().position(|a| a.to_str() == Some("--")) {
+        Some(split) => (&args[..split], &args[split + 1..]),
+        None => (args, &[][..]),
+    };
+    let has = |name: &str| flags.iter().any(|a| a.to_str() == Some(name));
+    if has("--help") || has("-h") {
         return Ok(Command::Help);
     }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    if has("--version") || has("-V") {
         return Ok(Command::Version);
     }
-    if args.iter().any(|a| a == "--keys") {
-        let other = args.iter().any(|a| a != "--keys");
+    if has("--keys") {
+        let other = flags.iter().any(|a| a.to_str() != Some("--keys")) || !paths.is_empty();
         if other {
             return Err(USAGE.to_string());
         }
         return Ok(Command::Keys);
     }
-    if args.iter().any(|a| a == "--clean-cache") {
-        let all = args.iter().any(|a| a == "--all");
-        let other = args.iter().any(|a| a != "--clean-cache" && a != "--all");
+    if has("--clean-cache") {
+        let all = has("--all");
+        let other = flags
+            .iter()
+            .any(|a| !matches!(a.to_str(), Some("--clean-cache" | "--all")))
+            || !paths.is_empty();
         if other {
             return Err(USAGE.to_string());
         }
@@ -145,18 +173,20 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     let mut dark = false;
     let mut path: Option<PathBuf> = None;
-    for arg in args {
-        match arg.as_str() {
-            "--dark" => dark = true,
-            "" => return Err(USAGE.to_string()),
-            s if s.starts_with('-') && s != "-" => return Err(USAGE.to_string()),
-            s => {
-                if path.is_some() {
-                    return Err(USAGE.to_string());
-                }
-                path = Some(PathBuf::from(s));
-            }
+    for arg in flags {
+        match arg.to_str() {
+            Some("--dark") => dark = true,
+            Some("") => return Err(USAGE.to_string()),
+            Some(s) if s.starts_with('-') && s != "-" => return Err(USAGE.to_string()),
+            Some(s) => take_path(&mut path, PathBuf::from(s))?,
+            // A non-UTF-8 argument that starts with `-` is still a flag; reject
+            // it with the usage text instead of treating it as a path.
+            None if arg.as_encoded_bytes().starts_with(b"-") => return Err(USAGE.to_string()),
+            None => take_path(&mut path, PathBuf::from(arg.clone()))?,
         }
+    }
+    for arg in paths {
+        take_path(&mut path, PathBuf::from(arg.clone()))?;
     }
     let Some(path) = path else {
         return Err(USAGE.to_string());
@@ -164,8 +194,17 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     Ok(Command::Run(Options { path, dark }))
 }
 
+/// Record the single positional path, rejecting an empty or second one.
+fn take_path(slot: &mut Option<PathBuf>, path: PathBuf) -> Result<(), String> {
+    if path.as_os_str().is_empty() || slot.is_some() {
+        return Err(USAGE.to_string());
+    }
+    *slot = Some(path);
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let opts = match parse_args(&args) {
         Ok(Command::Run(o)) => o,
         Ok(Command::Help) => {
@@ -232,8 +271,8 @@ mod tests {
     mod parse_args {
         use super::super::*;
 
-        fn a(v: &[&str]) -> Vec<String> {
-            v.iter().map(|s| s.to_string()).collect()
+        fn a(v: &[&str]) -> Vec<OsString> {
+            v.iter().map(OsString::from).collect()
         }
 
         #[test]
@@ -295,7 +334,12 @@ mod tests {
         #[test]
         fn version_text_says_where_chromium_came_from() {
             let text = version_text();
-            assert!(text.contains("(managed)") || text.contains("(override:"));
+            assert!(
+                ["(managed)", "(override:", "(system:", "(not found)"]
+                    .iter()
+                    .any(|marker| text.contains(marker)),
+                "browser source missing: {text}"
+            );
         }
 
         #[test]
@@ -368,6 +412,56 @@ mod tests {
         #[test]
         fn rejects_two_paths() {
             assert!(parse_args(&a(&["a.md", "b.md"])).is_err());
+        }
+
+        #[test]
+        fn dash_dash_makes_the_rest_a_path() {
+            assert_eq!(
+                parse_args(&a(&["--", "-dash.md"])).unwrap(),
+                Command::Run(Options {
+                    path: PathBuf::from("-dash.md"),
+                    dark: false,
+                })
+            );
+        }
+
+        #[test]
+        fn dash_dash_lets_a_flag_named_file_open() {
+            assert_eq!(
+                parse_args(&a(&["--", "--help"])).unwrap(),
+                Command::Run(Options {
+                    path: PathBuf::from("--help"),
+                    dark: false,
+                })
+            );
+        }
+
+        #[test]
+        fn dash_dash_stops_mode_flag_scanning() {
+            assert!(parse_args(&a(&["--keys", "--", "doc.md"])).is_err());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn non_utf8_flag_is_an_error() {
+            use std::os::unix::ffi::OsStringExt;
+            let flag = OsString::from_vec(b"--bad-\xff".to_vec());
+            assert!(parse_args(&[flag]).is_err());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn non_utf8_path_is_kept_as_a_path() {
+            use std::os::unix::ffi::OsStringExt;
+            let path = OsString::from_vec(b"doc-\xff.md".to_vec());
+            let parsed = parse_args(std::slice::from_ref(&path)).unwrap();
+            assert_eq!(
+                parsed,
+                Command::Run(Options {
+                    path: PathBuf::from(path),
+                    dark: false
+                })
+            );
         }
     }
 }

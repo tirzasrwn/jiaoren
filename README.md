@@ -347,16 +347,18 @@ document cannot exfiltrate data or load remote resources during rendering.
   across styled runs like `src/**db**/x` — is clipped inside that cell instead
   of widening the table. A cell holding an image or raw HTML still renders
   through the library.
-- `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;` and `&nbsp;` are decoded
-  in paragraphs and cells; other HTML entities show literally.
+- `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`, `&nbsp;` and other common
+  named entities (`&copy;`, `&mdash;`, arrows, currency signs) are decoded in
+  paragraphs and cells, as are numeric references (`&#35;`, `&#x1F600;`); unknown
+  entity names stay literal.
 
 ## Development
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo test
-cargo test -- --ignored        # needs headless chromium
+cargo test -- --ignored        # needs headless Chromium or the system Noto/FiraCode fonts
 ```
 
 `all` and `perf` clippy groups are denied in `Cargo.toml`, so the gate is
