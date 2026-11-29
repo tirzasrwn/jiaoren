@@ -131,14 +131,27 @@ fn report(error: &dyn std::fmt::Display) {
     }
 }
 
+/// Whether this process may touch the database at all.
+///
+/// A `cargo test` run may only use a directory that a test pointed
+/// `XDG_DATA_HOME` at, and only under the system temp dir: an exported
+/// `XDG_DATA_HOME` on a developer machine must never let test rows into the
+/// real database. Real runs are always permitted.
+fn db_permitted() -> bool {
+    if !cfg!(test) {
+        return true;
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .is_some_and(|dir| Path::new(&dir).starts_with(std::env::temp_dir()))
+}
+
 fn open() -> Option<Connection> {
-    let path = db_path()?;
-    // Tests opt in to a real database by pointing `XDG_DATA_HOME` at a temp
-    // directory. Without that opt-in a test run must never touch the
-    // developer's state, so it sees no database at all.
-    if cfg!(test) && std::env::var_os("XDG_DATA_HOME").is_none() {
+    // Refuse before resolving a path: nothing below may look at `HOME` when the
+    // test run was not given a throwaway database.
+    if !db_permitted() {
         return None;
     }
+    let path = db_path()?;
     match open_at(&path) {
         Ok(conn) => Some(conn),
         Err(err) => {
@@ -660,6 +673,20 @@ mod tests {
             positions: Vec::new(),
         };
         assert!(!save_state(&state));
+    }
+
+    #[test]
+    fn open_is_none_without_a_test_data_home() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _unset = DataHome::unset();
+        assert!(open().is_none());
+    }
+
+    #[test]
+    fn open_refuses_a_data_home_outside_the_temp_dir() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = DataHome::set(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(open().is_none());
     }
 
     #[test]
