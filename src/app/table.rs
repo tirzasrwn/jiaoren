@@ -92,8 +92,6 @@ impl TableUi {
         if ncols == 0 {
             return;
         }
-        // Right gutter kept free in the header's last cell for the copy icon.
-        const COPY_INSET: f32 = 18.0;
         let occurrence = next_occurrence(&mut self.occurrences, id);
         let available = ui.available_width();
         let spacing = ui.spacing().item_spacing.x;
@@ -140,118 +138,38 @@ impl TableUi {
                 // selection is active the hover fill is suppressed so it does not
                 // paint a second colour under the selection.
                 let spacing_y = ui.spacing().item_spacing.y;
+                let row_ctx = RowContext {
+                    widths,
+                    texts,
+                    ncols,
+                    table_width,
+                    spacing_y,
+                    prev_heights,
+                    hovered,
+                    fills: &fills,
+                };
                 egui::Grid::new(grid_id).show(ui, |ui| {
-                    let row_top = ui.cursor().min.y;
-                    paint_row_fill(
+                    Self::paint_row(
                         ui,
-                        row_top,
-                        table_width,
-                        spacing_y,
-                        prev_heights.first().copied(),
+                        &mut self.cell_cache,
+                        &row_ctx,
+                        &spec.header,
                         0,
-                        hovered,
-                        &fills,
+                        search,
+                        &mut frame_heights,
+                        &mut row_rects,
                     );
-                    for i in 0..ncols {
-                        let cell = spec.header.get(i).map_or("", String::as_str);
-                        // One block per cell, row-major; the row top is enough
-                        // to jump to it. Cells routed to the library are not
-                        // searchable, so they are not recorded.
-                        let (ranges, current, block) = if cell_needs_library_fallback(cell) {
-                            (Vec::new(), None, None)
-                        } else {
-                            let text = texts.get(i).map_or_else(|| Rc::from(""), Rc::clone);
-                            let block = search.record(ui, text);
-                            let (ranges, current) = search.highlights(block);
-                            (ranges, current, Some(block))
-                        };
-                        let selection = block.and_then(|b| search.selection_range(b));
-                        // The last header cell leaves room for the overlaid copy
-                        // icon, so a long header wraps instead of running under it.
-                        let inset = if i + 1 == ncols { COPY_INSET } else { 0.0 };
-                        let painted = render_cell(
-                            ui,
-                            cell_width(widths, i),
-                            inset,
-                            cell,
-                            &mut self.cell_cache,
-                            &ranges,
-                            current,
-                            selection,
-                        );
-                        if let Some(block) = block {
-                            search.set_height(block, painted.height);
-                            search.set_rect(block, painted.rect);
-                            search.set_char_map(block, painted.chars);
-                            for rect in painted.interactives {
-                                search.add_control(rect, egui::CursorIcon::PointingHand);
-                            }
-                        }
-                    }
-                    let bounds = ui.min_rect();
-                    frame_heights.push((bounds.bottom() - row_top).max(0.0));
-                    row_rects.push(hover_rect(
-                        egui::Rect::from_min_max(
-                            egui::pos2(bounds.left(), row_top),
-                            egui::pos2(bounds.right(), bounds.bottom()),
-                        ),
-                        spacing_y,
-                    ));
-                    ui.end_row();
                     for (data_index, row) in spec.rows.iter().enumerate() {
-                        let row_top = ui.cursor().min.y;
-                        let row_index = data_index + 1;
-                        paint_row_fill(
+                        Self::paint_row(
                             ui,
-                            row_top,
-                            table_width,
-                            spacing_y,
-                            prev_heights.get(row_index).copied(),
-                            row_index,
-                            hovered,
-                            &fills,
+                            &mut self.cell_cache,
+                            &row_ctx,
+                            row,
+                            data_index + 1,
+                            search,
+                            &mut frame_heights,
+                            &mut row_rects,
                         );
-                        for i in 0..ncols {
-                            let cell = row.get(i).map_or("", String::as_str);
-                            let (ranges, current, block) = if cell_needs_library_fallback(cell) {
-                                (Vec::new(), None, None)
-                            } else {
-                                let idx = row_index * ncols + i;
-                                let text = texts.get(idx).map_or_else(|| Rc::from(""), Rc::clone);
-                                let block = search.record(ui, text);
-                                let (ranges, current) = search.highlights(block);
-                                (ranges, current, Some(block))
-                            };
-                            let selection = block.and_then(|b| search.selection_range(b));
-                            let painted = render_cell(
-                                ui,
-                                cell_width(widths, i),
-                                0.0,
-                                cell,
-                                &mut self.cell_cache,
-                                &ranges,
-                                current,
-                                selection,
-                            );
-                            if let Some(block) = block {
-                                search.set_height(block, painted.height);
-                                search.set_rect(block, painted.rect);
-                                search.set_char_map(block, painted.chars);
-                                for rect in painted.interactives {
-                                    search.add_control(rect, egui::CursorIcon::PointingHand);
-                                }
-                            }
-                        }
-                        let bounds = ui.min_rect();
-                        frame_heights.push((bounds.bottom() - row_top).max(0.0));
-                        row_rects.push(hover_rect(
-                            egui::Rect::from_min_max(
-                                egui::pos2(bounds.left(), row_top),
-                                egui::pos2(bounds.right(), bounds.bottom()),
-                            ),
-                            spacing_y,
-                        ));
-                        ui.end_row();
                     }
                 });
                 // Overlay the copy icon inside the table's top-right corner instead
@@ -320,6 +238,105 @@ impl TableUi {
             ui.ctx().request_repaint();
         }
         self.copied |= copied;
+    }
+}
+
+/// Right gutter kept free in the header's last cell for the copy icon, so a
+/// long header wraps instead of running under the button.
+const COPY_INSET: f32 = 18.0;
+
+/// Per-frame geometry and styles shared by every row of one table.
+struct RowContext<'a> {
+    widths: &'a [f32],
+    texts: &'a [Rc<str>],
+    ncols: usize,
+    table_width: f32,
+    spacing_y: f32,
+    prev_heights: &'a [f32],
+    hovered: Option<usize>,
+    fills: &'a Fills,
+}
+
+impl TableUi {
+    /// Paint one grid row: its background fill, one searchable block per cell,
+    /// then the measured height and hover rect it contributes. The header row is
+    /// index 0 and leaves room in its last cell for the overlaid copy icon.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one row needs its geometry, cells, cell cache and search sinks"
+    )]
+    fn paint_row(
+        ui: &mut egui::Ui,
+        cache: &mut CommonMarkCache,
+        row: &RowContext<'_>,
+        cells: &[String],
+        row_index: usize,
+        search: &mut SearchUi,
+        heights: &mut Vec<f32>,
+        rects: &mut Vec<egui::Rect>,
+    ) {
+        let row_top = ui.cursor().min.y;
+        paint_row_fill(
+            ui,
+            row_top,
+            row.table_width,
+            row.spacing_y,
+            row.prev_heights.get(row_index).copied(),
+            row_index,
+            row.hovered,
+            row.fills,
+        );
+        for i in 0..row.ncols {
+            let cell = cells.get(i).map_or("", String::as_str);
+            // One block per cell, row-major; the row top is enough to jump to
+            // it. Cells routed to the library are not searchable, so they are
+            // not recorded.
+            let (ranges, current, block) = if cell_needs_library_fallback(cell) {
+                (Vec::new(), None, None)
+            } else {
+                let idx = row_index * row.ncols + i;
+                let text = row.texts.get(idx).map_or_else(|| Rc::from(""), Rc::clone);
+                let block = search.record(ui, text);
+                let (ranges, current) = search.highlights(block);
+                (ranges, current, Some(block))
+            };
+            let selection = block.and_then(|b| search.selection_range(b));
+            // The last header cell leaves room for the overlaid copy icon, so a
+            // long header wraps instead of running under it.
+            let inset = if row_index == 0 && i + 1 == row.ncols {
+                COPY_INSET
+            } else {
+                0.0
+            };
+            let painted = render_cell(
+                ui,
+                cell_width(row.widths, i),
+                inset,
+                cell,
+                cache,
+                &ranges,
+                current,
+                selection,
+            );
+            if let Some(block) = block {
+                search.set_height(block, painted.height);
+                search.set_rect(block, painted.rect);
+                search.set_char_map(block, painted.chars);
+                for rect in painted.interactives {
+                    search.add_control(rect, egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+        let bounds = ui.min_rect();
+        heights.push((bounds.bottom() - row_top).max(0.0));
+        rects.push(hover_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(bounds.left(), row_top),
+                egui::pos2(bounds.right(), bounds.bottom()),
+            ),
+            row.spacing_y,
+        ));
+        ui.end_row();
     }
 }
 
