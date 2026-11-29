@@ -460,6 +460,9 @@ fn is_thematic_break(t: &str) -> bool {
 }
 
 /// Emit a placeholder as its own HTML block: blank line first, blank line after.
+/// Type-7 HTML can never interrupt a paragraph, so the leading blank line stops
+/// the tag from being inlined; the trailing one keeps the next paragraph out of
+/// the block.
 fn push_placeholder(out: &mut String, tag: &str, id: &str) {
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
@@ -821,10 +824,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                     if let Some((block_end, body)) = quote_mermaid_block(&lines, i) {
                         let id = diagram_id(&body);
                         diagrams.insert(id.clone(), body.trim().to_string());
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            out.push('\n');
-                        }
-                        out.push_str(&format!("<mermaid id=\"{id}\">\n\n"));
+                        push_placeholder(&mut out, "mermaid", &id);
                         i = block_end;
                         continue;
                     }
@@ -850,10 +850,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                                     }
                                     let id = table_id(&spec);
                                     tables.insert(id.clone(), spec);
-                                    if !out.is_empty() && !out.ends_with("\n\n") {
-                                        out.push('\n');
-                                    }
-                                    out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
+                                    push_placeholder(&mut out, "mdtable", &id);
                                 }
                                 // The same rejected-table rule as the top-level
                                 // path: a quote table with an invalid delimiter
@@ -898,14 +895,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                             }
                             let id = table_id(&spec);
                             tables.insert(id.clone(), spec);
-                            // Blank line before the placeholder: type-7 HTML can
-                            // never interrupt a paragraph, so separate it first.
-                            if !out.is_empty() && !out.ends_with("\n\n") {
-                                out.push('\n');
-                            }
-                            // Trailing blank line keeps a following paragraph out
-                            // of the placeholder's HTML block, as with mermaid.
-                            out.push_str(&format!("<mdtable id=\"{id}\">\n\n"));
+                            push_placeholder(&mut out, "mdtable", &id);
                             i = j;
                             continue;
                         }
@@ -942,10 +932,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         } else {
                             let id = list_id(&spec);
                             lists.insert(id.clone(), spec);
-                            if !out.is_empty() && !out.ends_with("\n\n") {
-                                out.push('\n');
-                            }
-                            out.push_str(&format!("<mdlist id=\"{id}\">\n\n"));
+                            push_placeholder(&mut out, "mdlist", &id);
                         }
                         i = j;
                         continue;
@@ -1023,10 +1010,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                                 let src = doc_dir.join(target).to_string_lossy().into_owned();
                                 let id = image_id_with_title(&src, &alt, &title);
                                 images.insert(id.clone(), ImageSpec { src, alt, title });
-                                if !out.is_empty() && !out.ends_with("\n\n") {
-                                    out.push('\n');
-                                }
-                                out.push_str(&format!("<mdimg id=\"{id}\">\n\n"));
+                                push_placeholder(&mut out, "mdimg", &id);
                                 i = j;
                                 continue;
                             }
@@ -1034,12 +1018,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         let source = rewrite_images(&joined, doc_dir);
                         let id = paragraph_id(&source);
                         paragraphs.insert(id.clone(), source);
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            out.push('\n');
-                        }
-                        // Same trailing blank line as tables: keeps a following
-                        // paragraph out of the placeholder's HTML block.
-                        out.push_str(&format!("<mdpara id=\"{id}\">\n\n"));
+                        push_placeholder(&mut out, "mdpara", &id);
                         i = j;
                         continue;
                     }
@@ -1089,10 +1068,7 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
                         if !complex {
                             let id = quote_id(&spec);
                             quotes.insert(id.clone(), spec);
-                            if !out.is_empty() && !out.ends_with("\n\n") {
-                                out.push('\n');
-                            }
-                            out.push_str(&format!("<mdquote id=\"{id}\">\n\n"));
+                            push_placeholder(&mut out, "mdquote", &id);
                             i = lazy_end;
                             continue;
                         }
