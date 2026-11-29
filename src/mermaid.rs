@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::store::{self, CacheKind};
 
+/// How long `output_with_timeout` waits for a pipe to reach EOF after the child
+/// is gone. Only a process outside the killed group can keep one open.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Wall-clock limit for one Chromium render. `--virtual-time-budget` bounds the
 /// page, not the process: a hung browser would otherwise burn a worker forever.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -368,16 +372,21 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         .take()
         .ok_or_else(|| std::io::Error::other("no stderr pipe"))?;
     // Drain both pipes concurrently so a chatty render cannot fill a pipe and
-    // deadlock the wait loop.
-    let out_reader = std::thread::spawn(move || {
+    // deadlock the wait loop. Each reader reports over its own channel: a
+    // grandchild that escaped the process group can hold a pipe open after the
+    // kill, and joining such a reader would cost the caller its worker slot
+    // forever.
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
@@ -406,9 +415,10 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Joining after the child is gone also reaps the pipe readers.
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    // The child is gone, so both pipes must reach EOF; the timeout only fires
+    // when something outside the group still holds one open.
+    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
     if let Some(e) = error {
         return Err(e);
     }
@@ -661,8 +671,12 @@ fn managed_mermaid_js(cache_dir: &Path) -> PathBuf {
     cache_dir.join(format!("mermaid-{MERMAID_VERSION}.min.js"))
 }
 
-/// One download at a time per process: first-run diagram workers all call
-/// `ensure_mermaid_js`, and a shared temp path would truncate and corrupt.
+/// One mermaid.js fetch per process. Every first-run diagram worker calls
+/// `ensure_mermaid_js`, and without this they would each download the same
+/// 5 MB file and race to publish it. Only workers take this lock — the UI
+/// thread never calls `ensure_mermaid_js` — so a slow download blocks queued
+/// renders, never a frame. (Corruption is already handled by the unique
+/// `dest.<pid>-<nanos>.tmp` name below.)
 static MERMAID_DOWNLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Verify `path` against `expected`, removing a mismatch so it is never reused.
@@ -2230,6 +2244,30 @@ mod tests {
             }
             assert!(!alive, "grandchild {pid} survived the timeout");
             let _ = fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_pipe_held_by_an_escaped_grandchild_does_not_block_the_worker() {
+            let made = Command::new("setsid")
+                .arg("true")
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("setsid unavailable; skipping");
+                return;
+            }
+            let mut cmd = Command::new("/bin/sh");
+            // The escaped `setsid sleep` leaves the killed process group but
+            // inherits stdout, so the pipe stays open after the kill.
+            cmd.arg("-c").arg("setsid sleep 5 & sleep 30");
+            let start = Instant::now();
+            let err = output_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "draining the pipes must be bounded, took {:?}",
+                start.elapsed()
+            );
         }
 
         // C-08: adversarial concatenation must not panic.
