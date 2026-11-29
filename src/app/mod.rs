@@ -905,6 +905,7 @@ impl App {
                         chromium: Some(path),
                         mermaid_js: download_js,
                         cache_dir: download_cache.clone(),
+                        validated: std::sync::OnceLock::new(),
                     };
                     renderer
                         .ensure_mermaid_js_with(&mut send)
@@ -917,6 +918,7 @@ impl App {
             chromium: renderer.chromium.clone(),
             mermaid_js: renderer.mermaid_js.clone(),
             cache_dir: renderer.cache_dir.clone(),
+            validated: std::sync::OnceLock::new(),
         });
 
         let prepared = prepare(&text, parent_dir(&path));

@@ -8,7 +8,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::imageops::FilterType;
 use image::RgbaImage;
@@ -36,6 +36,11 @@ const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound the RGBA buffer handed to the texture uploader; `image::Limits` can
 /// still let a decoded grayscale/RGB image expand past this on `to_rgba8`.
 const MAX_IMAGE_RGBA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long a cached image key (id → file mtime) is trusted before the file is
+/// stat'ed again. Reload and the folder watcher cover the fast paths; this only
+/// bounds staleness for files edited from outside the viewer.
+const KEY_TTL: Duration = Duration::from_millis(500);
 
 /// How much larger than the cached texture the required texture may get before
 /// it is resized again from the decoded source. The first popup zoom step is
@@ -143,6 +148,13 @@ pub(crate) struct ImageUi {
     failures: HashMap<ImageKey, String>,
     /// Keys with a decode job queued or running.
     pending: HashSet<ImageKey>,
+    /// Cache key per image id, refreshed from disk at most every [`KEY_TTL`] so
+    /// the draw path costs no `stat` per image per frame.
+    keys: HashMap<String, ImageKey>,
+    /// When `keys` was last refreshed from disk.
+    keys_at: Instant,
+    /// Current version per image id: the O(n) eviction only runs when it changes.
+    live: HashMap<String, ImageKey>,
     queue: Arc<Mutex<VecDeque<Job>>>,
     result_tx: mpsc::Sender<WorkerMsg>,
     result_rx: mpsc::Receiver<WorkerMsg>,
@@ -172,7 +184,7 @@ pub(crate) struct ImageUi {
 impl ImageUi {
     pub(crate) fn new(images: HashMap<String, ImageSpec>) -> Self {
         let (tx, rx) = mpsc::channel();
-        ImageUi {
+        let mut ui = ImageUi {
             images,
             sources: HashMap::new(),
             source_order: VecDeque::new(),
@@ -180,6 +192,9 @@ impl ImageUi {
             textures: HashMap::new(),
             failures: HashMap::new(),
             pending: HashSet::new(),
+            keys: HashMap::new(),
+            keys_at: Instant::now(),
+            live: HashMap::new(),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             result_tx: tx,
             result_rx: rx,
@@ -191,7 +206,9 @@ impl ImageUi {
             popup_fresh: false,
             popup_closed_at: None,
             popup_closed_with_ctrl: false,
-        }
+        };
+        ui.refresh_keys_now();
+        ui
     }
 
     /// Record the document's reading column, zoom and viewport height once per
@@ -200,6 +217,7 @@ impl ImageUi {
         self.column = column;
         self.zoom = zoom;
         self.viewport_h = viewport_h;
+        self.refresh_keys();
         self.touched_sources.clear();
         self.trim_sources();
     }
@@ -215,6 +233,8 @@ impl ImageUi {
         self.failures.clear();
         lock(&self.queue).clear();
         self.pending.clear();
+        self.live.clear();
+        self.refresh_keys_now();
         if self
             .popup
             .as_ref()
@@ -349,11 +369,18 @@ impl ImageUi {
     }
 
     fn show_unpadded(&mut self, ui: &mut egui::Ui, id: &str) {
-        let spec = match self.images.get(id) {
-            Some(s) => s.clone(),
-            None => return, // unknown id: draw nothing, never panic
+        let Some(spec) = self.images.get(id).cloned() else {
+            return; // unknown id: draw nothing, never panic
         };
-        let key = key_for(id, &spec);
+        let Some(key) = self.image_key(id).cloned() else {
+            return; // the id vanished between the map and the key refresh
+        };
+        // Paint a cached failure from the borrow: a failure left on screen must
+        // not cost a `String` clone per image per frame.
+        if let Some(msg) = self.failures.get(&key) {
+            self.draw_error(ui, &spec, msg);
+            return;
+        }
         let intrinsic = self.intrinsic_for(&key);
         let display =
             intrinsic.map(|size| image_display_size(size, self.column, self.zoom, self.viewport_h));
@@ -465,7 +492,10 @@ impl ImageUi {
             },
         );
 
-        let key = key_for(&id, &spec);
+        let Some(key) = self.image_key(&id).cloned() else {
+            self.note_popup_closed(ctx, false);
+            return;
+        };
         let (iw, ih) = self.intrinsic_for(&key).unwrap_or((640.0, 320.0));
         let screen = ctx.content_rect();
         let margin = 10.0;
@@ -589,7 +619,8 @@ impl ImageUi {
     ) -> LoadState {
         // A reload or a changed mtime makes every other version of this image
         // dead: drop its texture and decoded source before adding the new one.
-        self.evict_other_versions(key);
+        // Checked once per version, not once per frame.
+        self.evict_version(key);
 
         if let Some(msg) = self.failures.get(key) {
             return LoadState::Failed(msg.clone());
@@ -723,9 +754,43 @@ impl ImageUi {
     /// True while `key` is still the on-disk version of an image in this
     /// document. Results from workers started before a reload are dropped.
     fn key_is_current(&self, key: &ImageKey) -> bool {
-        self.images
-            .get(&key.0)
-            .is_some_and(|spec| key_for(&key.0, spec) == *key)
+        self.keys.get(&key.0) == Some(key)
+    }
+
+    /// Cache key for `id`, from the map [`Self::refresh_keys`] keeps current.
+    fn image_key(&self, id: &str) -> Option<&ImageKey> {
+        self.keys.get(id)
+    }
+
+    /// Refresh the per-image keys from disk at most every [`KEY_TTL`]: one
+    /// `stat` per image per window, not per image per frame.
+    fn refresh_keys(&mut self) {
+        if self.keys_at.elapsed() < KEY_TTL {
+            return;
+        }
+        self.refresh_keys_now();
+    }
+
+    /// Refresh the key map unconditionally: on install, the document's files
+    /// must be stat'ed even though the previous refresh just happened.
+    fn refresh_keys_now(&mut self) {
+        self.keys_at = Instant::now();
+        self.keys = self
+            .images
+            .iter()
+            .map(|(id, spec)| (id.clone(), key_for(id, spec)))
+            .collect();
+    }
+
+    /// Evict other versions of `id`'s file only when the current version
+    /// changed. The draw path calls this for every image every frame, and the
+    /// eviction is five whole-container scans.
+    fn evict_version(&mut self, key: &ImageKey) {
+        if self.live.get(&key.0) == Some(key) {
+            return;
+        }
+        self.live.insert(key.0.clone(), key.clone());
+        self.evict_other_versions(key);
     }
 
     fn placeholder_size(&self) -> (f32, f32) {

@@ -86,6 +86,12 @@ pub struct Renderer {
     pub mermaid_js: PathBuf,
     /// Directory holding cached SVGs, error text and the HTML scratch page.
     pub cache_dir: PathBuf,
+    /// Verdict of the one-time cache-root privacy check. `cached` runs on the
+    /// UI thread for every diagram every frame, so it must not re-create and
+    /// re-stat the directory; `render` and the download path still validate
+    /// unconditionally because they write and execute. Struct literals set it
+    /// to `OnceLock::new()`.
+    pub(crate) validated: std::sync::OnceLock<Result<(), String>>,
 }
 
 /// Age that a temp file must reach before it is pruned, so a `.tmp` another
@@ -455,6 +461,7 @@ impl Renderer {
             chromium: None,
             mermaid_js,
             cache_dir,
+            validated: std::sync::OnceLock::new(),
         }
     }
 
@@ -472,9 +479,15 @@ impl Renderer {
 
     /// Cached outcome for `id` in `theme`; `None` when nothing is cached yet.
     pub fn cached(&self, id: &str, theme: Theme) -> Option<Result<PathBuf, String>> {
-        // Same fail-closed rule as `render`: never show an SVG or cached error
-        // read from a cache root that is not a real private directory.
-        if ensure_private_dir(&self.cache_dir).is_err() {
+        // Same fail-closed rule as `render`, but the privacy check is a verdict
+        // this `Renderer` keeps: the html hook asks for every diagram every
+        // frame, and a per-call `ensure_private_dir` would be several syscalls
+        // per diagram per frame on the UI thread.
+        if self
+            .validated
+            .get_or_init(|| ensure_private_dir(&self.cache_dir))
+            .is_err()
+        {
             return None;
         }
         let svg = self.svg_path(id, theme);
@@ -1291,6 +1304,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: cache.join("mermaid.min.js"),
                 cache_dir: cache.to_path_buf(),
+                validated: std::sync::OnceLock::new(),
             }
         }
 
@@ -1963,6 +1977,7 @@ mod tests {
                 chromium: Some(PathBuf::from("/nonexistent/chrome")),
                 mermaid_js: link.join("mermaid.min.js"),
                 cache_dir: link,
+                validated: std::sync::OnceLock::new(),
             };
             match r.render("k", "graph TD; A-->B;", Theme::Light) {
                 Err(RenderError::Cache(msg)) => {
@@ -1985,6 +2000,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: link.join("mermaid.min.js"),
                 cache_dir: link,
+                validated: std::sync::OnceLock::new(),
             };
             fs::write(r.svg_path("k", Theme::Light), b"<svg/>").unwrap();
             fs::write(r.err_path("k", Theme::Dark), b"Parse error: x").unwrap();

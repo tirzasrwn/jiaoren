@@ -444,6 +444,21 @@ impl DiagramUi {
         }
     }
 
+    /// Intrinsic SVG size for `id` in `theme`, for a placeholder whose file may
+    /// not exist yet. The draw path asks for every diagram every frame, so a
+    /// missing file must cost one `stat`, not an `open`+`read` that can only
+    /// fail; the size is cached once the file appears.
+    fn intrinsic_if_present(&mut self, id: &str, theme: Theme, svg: &Path) -> Option<(f32, f32)> {
+        let key = format!("{id}-{}", theme.as_str());
+        if let Some(size) = self.sizes.get(&key) {
+            return *size;
+        }
+        if !svg.exists() {
+            return None;
+        }
+        self.intrinsic(id, theme, svg)
+    }
+
     /// The texture that covers drawing `id` at `display_width` points: request
     /// the exact bucket lazily, then return the sharpest ready raster at or
     /// below it. A smaller ready raster is still returned (mildly blurred)
@@ -810,8 +825,8 @@ impl DiagramUi {
         let path = self.renderer.svg_path(id, self.theme);
         let other_path = self.renderer.svg_path(id, other);
         let (w, h) = self
-            .intrinsic(id, self.theme, &path)
-            .or_else(|| self.intrinsic(id, other, &other_path))
+            .intrinsic_if_present(id, self.theme, &path)
+            .or_else(|| self.intrinsic_if_present(id, other, &other_path))
             .unwrap_or((640.0, 320.0));
         let (w, h) = diagram_inline_size((w, h), self.column, self.zoom, self.viewport_h);
         let viewport_top = ui.clip_rect().top();
@@ -850,6 +865,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
             ui.set_ready(false);
@@ -984,6 +1000,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
             let ctx = egui::Context::default();
@@ -1012,6 +1029,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d.clone(),
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, HashMap::new(), Theme::Light);
             // Raster jobs on a missing file fail fast and touch no network or
@@ -1047,6 +1065,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
             assert!(enqueue_diagram(
