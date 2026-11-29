@@ -170,6 +170,14 @@ pub struct QuoteSpec {
     pub lines: Vec<(u8, String)>,
 }
 
+/// The placeholder-id format: the first 16 hex characters of the BLAKE3 hash of
+/// a canonical string. Every block id here is built this way, so the width is
+/// changed in exactly one place.
+fn short_id(canon: &str) -> String {
+    let hex = blake3::hash(canon.as_bytes()).to_hex();
+    hex.as_str()[..16].to_string()
+}
+
 /// Stable id for a quote block.
 pub fn quote_id(spec: &QuoteSpec) -> String {
     let mut canon = String::new();
@@ -179,8 +187,7 @@ pub fn quote_id(spec: &QuoteSpec) -> String {
         canon.push_str(text);
         canon.push('\u{1e}');
     }
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&canon)
 }
 
 /// A top-level list block, parsed out of the Markdown before rendering.
@@ -227,8 +234,7 @@ pub struct TableSpec {
 
 /// Stable 16-hex-character id for a mermaid diagram source.
 pub fn diagram_id(source: &str) -> String {
-    let hex = blake3::hash(source.trim().as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(source.trim())
 }
 
 /// Stable 16-hex-character id for a table's header and cell contents.
@@ -238,14 +244,12 @@ pub fn table_id(spec: &TableSpec) -> String {
         canon.push('\u{1e}');
         canon.push_str(&row.join("\u{1f}"));
     }
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&canon)
 }
 
 /// Stable 16-hex-character id for a paragraph's rewritten Markdown source.
 pub fn paragraph_id(source: &str) -> String {
-    let hex = blake3::hash(source.trim().as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(source.trim())
 }
 
 /// Stable 16-hex-character id for a list block's items.
@@ -275,8 +279,7 @@ pub fn list_id(spec: &ListSpec) -> String {
         canon.push('\u{1f}');
         canon.push_str(item.text.trim_end());
     }
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&canon)
 }
 
 /// Stable 16-hex-character id for an image's resolved path and alt text.
@@ -285,7 +288,7 @@ pub fn image_id(src: &str, alt: &str) -> String {
     canon.push_str(src.trim());
     canon.push('\u{1f}');
     canon.push_str(alt.trim());
-    hash_image(&canon)
+    short_id(&canon)
 }
 
 /// Stable id with the title appended only when present, so title-less images
@@ -302,12 +305,7 @@ fn image_id_with_title(src: &str, alt: &str, title: &str) -> String {
     canon.push_str(alt.trim());
     canon.push('\u{1f}');
     canon.push_str(title);
-    hash_image(&canon)
-}
-
-fn hash_image(canon: &str) -> String {
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&canon)
 }
 
 /// Stable 16-hex-character id for a heading's level, text and occurrence.
@@ -400,9 +398,7 @@ fn looks_like_autolink(inner: &str) -> bool {
 }
 
 pub fn heading_id(level: u8, text: &str, occurrence: usize) -> String {
-    let canon = format!("{level}\u{1f}{text}\u{1f}{occurrence}");
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&format!("{level}\u{1f}{text}\u{1f}{occurrence}"))
 }
 
 /// Stable 16-hex-character id for a code block's language and text.
@@ -411,8 +407,7 @@ pub fn code_id(lang: &str, text: &str) -> String {
     canon.push_str(lang);
     canon.push('\u{1f}');
     canon.push_str(text);
-    let hex = blake3::hash(canon.as_bytes()).to_hex();
-    hex.as_str()[..16].to_string()
+    short_id(&canon)
 }
 
 /// True when `line` may open a top-level paragraph: it starts at column 0, is
