@@ -339,6 +339,34 @@ fn download_failure_reason(err: &DownloadError) -> String {
     }
 }
 
+/// Drain whatever the first-run download worker has sent. Returns the latest
+/// status text and, once the worker has finished, its verdict.
+fn drain_downloads(
+    rx: &mpsc::Receiver<DownloadMsg>,
+) -> (Option<String>, Option<Result<(), DownloadError>>) {
+    let mut status = None;
+    let mut done = None;
+    loop {
+        match rx.try_recv() {
+            Ok(DownloadMsg::Status(text)) => status = Some(text),
+            Ok(DownloadMsg::Done(result)) => done = Some(result),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker died without a verdict. Report it so the gate
+                // shuts with a reason instead of "preparing" forever, and
+                // `poll_downloads` stops asking for a 150 ms repaint.
+                if done.is_none() {
+                    done = Some(Err(DownloadError::Chromium(
+                        "download worker exited".to_string(),
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    (status, done)
+}
+
 /// Renders an HTML placeholder through the diagram, table or paragraph UI.
 type HtmlFn = Box<dyn Fn(&mut egui::Ui, &str)>;
 
@@ -449,6 +477,13 @@ fn next_document(
         .ok_or_else(|| "no other markdown files in this folder".to_string())?;
     let text = read_doc(&next).map_err(|e| format!("cannot open {}: {e}", next.display()))?;
     Ok((next, text))
+}
+
+/// Drop a jump history that belongs to the document being left. `]`/`[` swap
+/// the open file, and offsets recorded while reading the old one must not move
+/// the new document on `Ctrl+O`/`Ctrl+I`.
+fn reset_jumps_for_new_document(jumps: &mut JumpList) {
+    *jumps = JumpList::default();
 }
 
 /// Hand `url` to the desktop opener without a shell. `$BROWSER` wins, then the
@@ -1259,6 +1294,7 @@ impl App {
         // A different document starts with no search and a fresh index.
         self.search.borrow_mut().reset();
         self.toc.reset();
+        reset_jumps_for_new_document(&mut self.jumps);
         self.last_mtime = std::fs::metadata(&self.path)
             .and_then(|m| m.modified())
             .ok();
@@ -1302,12 +1338,11 @@ impl App {
     fn poll_downloads(&mut self, ctx: &egui::Context) {
         let mut done = None;
         if let Some(rx) = &self.download_rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    DownloadMsg::Status(text) => self.download_status = Some(text),
-                    DownloadMsg::Done(result) => done = Some(result),
-                }
+            let (status, finished) = drain_downloads(rx);
+            if status.is_some() {
+                self.download_status = status;
             }
+            done = finished;
         }
         if let Some(result) = done {
             let had_progress = self.download_status.is_some();
@@ -2952,10 +2987,12 @@ mod tests {
 
     mod download_gate {
         use super::super::diagram::Gate;
-        use super::super::{apply_download_result, DiagramUi, DownloadError};
+        use super::super::{
+            apply_download_result, drain_downloads, DiagramUi, DownloadError, DownloadMsg,
+        };
         use crate::mermaid::{Renderer, Theme};
         use std::collections::HashMap;
-        use std::sync::Arc;
+        use std::sync::{mpsc, Arc};
 
         fn ui() -> DiagramUi {
             let d = std::env::temp_dir().join(format!("jiaoren-dl-{}", std::process::id()));
@@ -2986,6 +3023,32 @@ mod tests {
             // Chromium; the caller gets the same failure for the banner.
             assert!(matches!(&d.gate, Gate::Failed(msg) if msg.contains("mermaid.js")));
             assert!(matches!(err, DownloadError::MermaidJs(_)));
+        }
+
+        #[test]
+        fn a_dead_download_worker_shuts_the_gate_instead_of_staying_preparing() {
+            let (tx, rx) = mpsc::channel::<DownloadMsg>();
+            drop(tx); // the worker exited without sending `Done`
+            let (status, done) = drain_downloads(&rx);
+            assert!(status.is_none());
+            let result = done.expect("a disconnected worker must produce a verdict");
+            let mut d = ui();
+            d.hold_gate();
+            let err = apply_download_result(&mut d, result).unwrap_err();
+            assert!(matches!(&d.gate, Gate::Failed(_)));
+            assert!(matches!(err, DownloadError::Chromium(_)));
+        }
+
+        #[test]
+        fn a_finished_download_keeps_its_verdict_when_the_worker_exits() {
+            // The sender drops right after `Done`; that must not turn a
+            // successful install into a failure report.
+            let (tx, rx) = mpsc::channel::<DownloadMsg>();
+            tx.send(DownloadMsg::Done(Ok(()))).unwrap();
+            drop(tx);
+            let (status, done) = drain_downloads(&rx);
+            assert!(status.is_none());
+            assert!(matches!(done, Some(Ok(()))));
         }
     }
 
@@ -3018,7 +3081,9 @@ mod tests {
     }
 
     mod navigation {
-        use super::super::{documents_in, next_document, step_document};
+        use super::super::{
+            documents_in, next_document, reset_jumps_for_new_document, step_document, JumpList,
+        };
         use std::path::{Path, PathBuf};
 
         fn temp_dir(tag: &str) -> PathBuf {
@@ -3026,6 +3091,19 @@ mod tests {
                 std::env::temp_dir().join(format!("jiaoren-nav-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             dir
+        }
+
+        #[test]
+        fn a_document_switch_starts_with_no_jump_history() {
+            // `]`/`[` swap the file; offsets recorded while reading the old one
+            // would move the new document to an arbitrary place on Ctrl+O.
+            let mut jumps = JumpList::default();
+            jumps.record(10.0);
+            jumps.record(20.0);
+            assert!(jumps.take_back(30.0).is_some());
+            reset_jumps_for_new_document(&mut jumps);
+            assert_eq!(jumps.take_back(0.0), None);
+            assert_eq!(jumps.take_forward(0.0), None);
         }
 
         #[test]

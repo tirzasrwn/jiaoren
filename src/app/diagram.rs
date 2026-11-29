@@ -391,7 +391,10 @@ impl DiagramUi {
         }
         match self.renderer.cached(id, self.theme) {
             Some(Ok(svg)) => self.draw_svg(ui, id, &svg, self.theme),
-            Some(Err(msg)) => self.draw_error(ui, id, &msg),
+            Some(Err(msg)) => {
+                self.placeholders.remove(id);
+                self.draw_error(ui, id, &msg);
+            }
             None => {
                 // Only render diagrams near the viewport; a 120-diagram document
                 // would otherwise saturate the workers while the user reads.
@@ -682,7 +685,13 @@ impl DiagramUi {
                     }
                 }
             }
-            RasterDraw::Failed(msg) => self.draw_error(ui, id, &msg),
+            // A failed raster never becomes the `Ready` draw that ends a
+            // placeholder; drop it here so a later success cannot re-anchor the
+            // document against geometry from an earlier frame.
+            RasterDraw::Failed(msg) => {
+                self.placeholders.remove(id);
+                self.draw_error(ui, id, &msg);
+            }
             RasterDraw::Pending => self.draw_placeholder(ui, id),
         }
     }
@@ -1225,6 +1234,73 @@ mod tests {
                 (ctx.pixels_per_point() * 100.0).round() as i32
             ));
             assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
+        fn a_failed_raster_drops_the_placeholder_so_a_later_success_does_not_reanchor() {
+            let d = std::env::temp_dir().join(format!("jiaoren-ph-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let svg = d.join("abc.svg");
+            std::fs::write(
+                &svg,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"></svg>"#,
+            )
+            .unwrap();
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d.clone(),
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, sources(), Theme::Light);
+            ui.column = 900.0;
+            ui.zoom = 1.0;
+            ui.viewport_h = 600.0;
+            let ctx = egui::Context::default();
+            let ppp = ctx.pixels_per_point();
+            let (iw, ih) =
+                crate::mermaid::parse_svg_size(&std::fs::read_to_string(&svg).unwrap()).unwrap();
+            let (dw, _dh) = diagram_inline_size((iw, ih), ui.column, ui.zoom, ui.viewport_h);
+            let bucket = bucket_for_scale(dw / iw, iw, ih, ppp);
+            let key = raster_key("abc", Theme::Light, bucket, ppp);
+
+            // A placeholder drawn earlier above the viewport, whose height is
+            // far from the final image: if it survives a failure it re-anchors.
+            ui.placeholders.insert(
+                "abc".to_string(),
+                Placeholder {
+                    top: -50.0,
+                    height: 1.0,
+                    viewport_top: 0.0,
+                },
+            );
+            ui.rasters
+                .insert(key.clone(), Raster::Failed("boom".to_string()));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |frame_ui| {
+                ui.draw_svg(frame_ui, "abc", &svg, Theme::Light);
+            });
+            out.textures_delta.clear();
+            assert!(
+                !ui.placeholders.contains_key("abc"),
+                "a failed raster must drop the placeholder it can no longer end"
+            );
+
+            // The same id now draws successfully (e.g. the other theme's SVG).
+            let texture = ctx.load_texture(
+                "placeholder-probe",
+                egui::ColorImage::filled([1, 1], egui::Color32::RED),
+                egui::TextureOptions::LINEAR,
+            );
+            ui.rasters.insert(key, Raster::Ready(texture));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |frame_ui| {
+                ui.draw_svg(frame_ui, "abc", &svg, Theme::Light);
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                ui.scroll_adjust, 0.0,
+                "a stale placeholder must not re-anchor the document"
+            );
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]

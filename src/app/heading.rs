@@ -95,23 +95,8 @@ impl HeadingUi {
 /// suffix numbering is stable.
 pub(crate) fn record_heading_anchor(search: &mut SearchUi, text: &str, block: usize) {
     let slug = crate::doc::slug(text);
-    let anchor = unique_anchor(&slug, |candidate| search.anchor_block(candidate).is_some());
+    let anchor = search.claim_anchor(&slug);
     search.record_anchor(&anchor, block);
-}
-
-/// `slug`, or the first free `slug-N` when an earlier heading claimed it.
-fn unique_anchor(slug: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(slug) {
-        return slug.to_string();
-    }
-    let mut n = 1u32;
-    loop {
-        let candidate = format!("{slug}-{n}");
-        if !taken(&candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
 }
 
 /// Font size of a heading at `body` size: H1 = 1.6×, H2 1.4×, H3 1.2×,
@@ -130,12 +115,14 @@ pub(crate) fn heading_size(level: u8, body: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     mod anchors {
-        use super::super::{record_heading_anchor, unique_anchor};
+        use super::super::record_heading_anchor;
         use crate::app::searchui::SearchUi;
 
         #[test]
         fn a_free_slug_is_recorded_as_is() {
-            assert_eq!(unique_anchor("intro", |_| false), "intro");
+            let mut search = SearchUi::new();
+            record_heading_anchor(&mut search, "Intro", 3);
+            assert_eq!(search.anchor_block("intro"), Some(3));
         }
 
         #[test]
@@ -161,6 +148,21 @@ mod tests {
             record_heading_anchor(&mut search, "Same", 3);
             assert_eq!(search.anchor_block("same-1"), Some(2));
             assert_eq!(search.anchor_block("same-2"), Some(3));
+        }
+
+        #[test]
+        fn suffix_numbering_restarts_each_frame() {
+            // Anchors live for one frame; the suffix cursor must reset with them
+            // or the second frame's first duplicate jumps to `same-42`.
+            let mut search = SearchUi::new();
+            record_heading_anchor(&mut search, "Same", 1);
+            record_heading_anchor(&mut search, "Same", 2);
+            assert_eq!(search.anchor_block("same-1"), Some(2));
+            search.begin_frame();
+            record_heading_anchor(&mut search, "Same", 3);
+            record_heading_anchor(&mut search, "Same", 4);
+            assert_eq!(search.anchor_block("same"), Some(3));
+            assert_eq!(search.anchor_block("same-1"), Some(4));
         }
     }
 

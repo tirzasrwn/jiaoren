@@ -58,6 +58,9 @@ pub(crate) struct SearchUi {
     controls: Vec<(egui::Rect, egui::CursorIcon)>,
     /// Heading anchors painted this frame: slug → block index.
     anchors: std::collections::HashMap<String, usize>,
+    /// Next suffix to try per slug while numbering duplicate anchors this frame.
+    /// Kept so N duplicate headings cost O(N) probes, not O(N²).
+    anchor_next: std::collections::HashMap<String, u32>,
     /// Heading id → block index, for the index overlay jump.
     heading_blocks: std::collections::HashMap<String, usize>,
     /// Recompute hits from the next frame's block texts, after a reload kept
@@ -86,6 +89,7 @@ impl SearchUi {
             rects: Vec::new(),
             controls: Vec::new(),
             anchors: std::collections::HashMap::new(),
+            anchor_next: std::collections::HashMap::new(),
             heading_blocks: std::collections::HashMap::new(),
             recompute_after_frame: false,
         }
@@ -100,6 +104,7 @@ impl SearchUi {
         self.rects.clear();
         self.controls.clear();
         self.anchors.clear();
+        self.anchor_next.clear();
         self.heading_blocks.clear();
     }
 
@@ -119,6 +124,7 @@ impl SearchUi {
         self.rects.clear();
         self.controls.clear();
         self.anchors.clear();
+        self.anchor_next.clear();
         self.heading_blocks.clear();
         self.origin = None;
         self.recompute_after_frame = false;
@@ -193,6 +199,23 @@ impl SearchUi {
     /// Block for a heading id painted last frame.
     pub(crate) fn heading_block(&self, id: &str) -> Option<usize> {
         self.heading_blocks.get(id).copied()
+    }
+
+    /// Next free GitHub-style anchor for `slug` this frame: the plain slug,
+    /// else `slug-1`, `slug-2`, … A per-slug cursor means repeated headings
+    /// continue where the last duplicate stopped instead of re-probing every
+    /// earlier suffix, so N duplicates cost O(N) probes.
+    pub(crate) fn claim_anchor(&mut self, slug: &str) -> String {
+        if !self.anchors.contains_key(slug) {
+            return slug.to_string();
+        }
+        let SearchUi {
+            anchors,
+            anchor_next,
+            ..
+        } = self;
+        let next = anchor_next.entry(slug.to_string()).or_insert(1);
+        unique_anchor(slug, next, |candidate| anchors.contains_key(candidate))
     }
 
     /// Record a heading's anchor slug so `#slug` links can jump to it.
@@ -519,6 +542,19 @@ impl SearchUi {
     }
 }
 
+/// First free `slug-N` from the per-slug cursor `next`. The caller keeps
+/// `next` for the frame, so N duplicate headings cost O(N) probes in total
+/// rather than O(N²): the cursor never re-walks suffixes already claimed.
+fn unique_anchor(slug: &str, next: &mut u32, taken: impl Fn(&str) -> bool) -> String {
+    loop {
+        let candidate = format!("{slug}-{next}");
+        *next += 1;
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod positions {
@@ -597,6 +633,53 @@ mod tests {
             assert_eq!(s.anchor_block("missing"), None);
             s.begin_frame();
             assert_eq!(s.anchor_block("intro"), None);
+        }
+
+        #[test]
+        fn claim_anchor_numbers_duplicates_and_skips_taken_suffixes() {
+            let mut s = SearchUi::new();
+            assert_eq!(s.claim_anchor("same"), "same");
+            s.record_anchor("same", 0);
+            assert_eq!(s.claim_anchor("same"), "same-1");
+            s.record_anchor("same-1", 1);
+            assert_eq!(s.claim_anchor("same"), "same-2");
+        }
+
+        #[test]
+        fn claim_anchor_cursor_resets_with_the_frame() {
+            let mut s = SearchUi::new();
+            s.record_anchor("same", 0);
+            assert_eq!(s.claim_anchor("same"), "same-1");
+            s.begin_frame();
+            assert_eq!(s.claim_anchor("same"), "same");
+        }
+
+        #[test]
+        fn duplicate_anchor_numbering_is_amortised_linear() {
+            // The draw path records every heading every frame. The per-slug
+            // cursor must make N duplicates cost O(N) probes, not O(N^2).
+            use std::cell::Cell;
+            use std::collections::HashMap;
+            let mut taken: HashMap<String, usize> = HashMap::new();
+            let mut cursors: HashMap<String, u32> = HashMap::new();
+            let probes = Cell::new(0usize);
+            for block in 0..1000usize {
+                let anchor = if !taken.contains_key("same") {
+                    "same".to_string()
+                } else {
+                    let next = cursors.entry("same".to_string()).or_insert(1);
+                    super::super::unique_anchor("same", next, |candidate| {
+                        probes.set(probes.get() + 1);
+                        taken.contains_key(candidate)
+                    })
+                };
+                taken.insert(anchor, block);
+            }
+            assert!(
+                probes.get() <= 2 * 1000,
+                "probes = {} for 1000 duplicates",
+                probes.get()
+            );
         }
 
         #[test]
