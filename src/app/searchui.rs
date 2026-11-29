@@ -655,31 +655,20 @@ mod tests {
         }
 
         #[test]
-        fn duplicate_anchor_numbering_is_amortised_linear() {
-            // The draw path records every heading every frame. The per-slug
-            // cursor must make N duplicates cost O(N) probes, not O(N^2).
-            use std::cell::Cell;
-            use std::collections::HashMap;
-            let mut taken: HashMap<String, usize> = HashMap::new();
-            let mut cursors: HashMap<String, u32> = HashMap::new();
-            let probes = Cell::new(0usize);
-            for block in 0..1000usize {
-                let anchor = if !taken.contains_key("same") {
-                    "same".to_string()
-                } else {
-                    let next = cursors.entry("same".to_string()).or_insert(1);
-                    super::super::unique_anchor("same", next, |candidate| {
-                        probes.set(probes.get() + 1);
-                        taken.contains_key(candidate)
-                    })
-                };
-                taken.insert(anchor, block);
+        fn duplicate_anchor_numbering_advances_the_cursor_once_per_heading() {
+            // The draw path records every heading every frame through
+            // `claim_anchor`. Driving the real method proves each claim advances
+            // the per-slug cursor by exactly one: a revert to probing `slug-1`,
+            // `slug-2`, … per heading leaves the cursor at 2 after N claims (F-03).
+            let mut s = SearchUi::new();
+            let n = 1000usize;
+            for block in 0..n {
+                let anchor = s.claim_anchor("same");
+                s.record_anchor(&anchor, block);
             }
-            assert!(
-                probes.get() <= 2 * 1000,
-                "probes = {} for 1000 duplicates",
-                probes.get()
-            );
+            assert_eq!(s.anchor_next.get("same"), Some(&1000u32));
+            assert!(s.anchor_block("same").is_some());
+            assert!(s.anchor_block("same-999").is_some());
         }
 
         #[test]

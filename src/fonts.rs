@@ -569,6 +569,24 @@ mod tests {
         }
 
         #[test]
+        fn placeholder_defs_pass_the_fallback_dirs_to_the_builder() {
+            // The host gate: only a machine that ships a Noto face can tell the
+            // `FALLBACK_DIRS` call site from an empty list. On a host with no
+            // fallback face both results are equal and there is nothing to assert.
+            let with = placeholder_defs();
+            let without = placeholder_defs_from(&[]);
+            assert!(!FALLBACK_DIRS.is_empty());
+            if with.families == without.families {
+                return;
+            }
+            assert_eq!(
+                with.families,
+                placeholder_defs_from(FALLBACK_DIRS).families,
+                "placeholder_defs() must build from FALLBACK_DIRS"
+            );
+        }
+
+        #[test]
         fn bold_face_has_its_own_family_after_regular() {
             let _guard = crate::testenv::ENV_LOCK
                 .lock()

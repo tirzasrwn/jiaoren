@@ -481,12 +481,16 @@ fn is_paragraph_text(line: &str) -> bool {
 }
 
 /// True when a GFM table starts at `lines[j]`: the row carries a `|` and the
-/// next line is a delimiter row, so the table taker must own both lines.
+/// next line is a delimiter row with the same cell count, so the table taker
+/// must own both lines. The count check matters: a one-cell delimiter row
+/// (`---`, `:-:`) is shape-valid but cannot delimit a multi-cell header, and
+/// `take_table` rejects that pair (review F-02).
 fn starts_table(lines: &[&str], j: usize) -> bool {
-    lines[j].contains('|')
-        && lines
-            .get(j + 1)
-            .is_some_and(|next| looks_like_delimiter_row(next))
+    let header = lines[j];
+    header.contains('|')
+        && lines.get(j + 1).is_some_and(|next| {
+            looks_like_delimiter_row(next) && split_row(next).len() == split_row(header).len()
+        })
 }
 
 fn is_thematic_break(t: &str) -> bool {
@@ -2281,13 +2285,16 @@ fn reference_or_inline(
 }
 
 /// A rewritten link destination: angle-bracket it when a bare destination would
-/// end early or be invalid (whitespace, parentheses, angle brackets) — audit
-/// P-09. The image path has the same rule in [`file_uri`].
+/// end early or be invalid (whitespace, parentheses) — audit P-09. A `<`/`>`
+/// inside the URL is left bare: the pointy form ends at the first `>`, so
+/// bracketing such a destination would truncate it (review F-01). The image
+/// path has the same rule in [`file_uri`].
 fn link_destination(url: &str) -> String {
-    if url
+    let bare_breaks = url
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
-    {
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')'));
+    let pointy_breaks = url.chars().any(|c| matches!(c, '<' | '>'));
+    if bare_breaks && !pointy_breaks {
         format!("<{url}>")
     } else {
         url.to_string()
@@ -3824,6 +3831,27 @@ mod tests {
         }
 
         #[test]
+        fn one_cell_delimiter_row_does_not_claim_a_paragraph_line() {
+            // `take_table` rejects these pairs (the delimiter row does not match
+            // the header), so the look-ahead must not split the paragraph (F-02).
+            let p = prepare("alpha\nA | B\n---\n", Path::new("/d"));
+            assert!(
+                !p.paragraphs.values().any(|s| s == "alpha"),
+                "the run was split before the heading: {:?}",
+                p.paragraphs
+            );
+            let p = prepare("alpha\nsee table | below\n:-:\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.paragraphs);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "alpha\nsee table | below\n:-:"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
         fn interior_pipe_line_stays_in_one_paragraph() {
             let p = prepare("alpha\nbeta | gamma\ndelta\n", Path::new("/d"));
             assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
@@ -4457,6 +4485,15 @@ mod tests {
             let p = prepare("[baz]: /plain\n\nsee [baz]\n", Path::new("/d"));
             let src = p.paragraphs.values().next().expect("paragraph");
             assert!(src.contains("[baz](/plain)"), "{src:?}");
+        }
+
+        #[test]
+        fn angle_reference_destination_stays_bare_when_it_holds_an_angle() {
+            // A bare destination may contain `<`/`>`; angle-bracketing it makes
+            // pulldown stop at the first `>` and spill the rest as text (F-01).
+            let p = prepare("[b]: a>b\n\nsee [b]\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert!(src.contains("[b](a>b)"), "{src:?}");
         }
 
         #[test]

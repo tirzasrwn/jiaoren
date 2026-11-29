@@ -256,6 +256,16 @@ fn save_state_at(conn: &Connection, state: &State) -> rusqlite::Result<()> {
              SELECT path FROM positions ORDER BY updated_at DESC LIMIT -1 OFFSET 32)",
         [],
     )?;
+    // Fold the 0.7.5 TEXT twin of a path just written as BLOB: SQLite keys the
+    // two storage classes separately, so `ON CONFLICT` cannot merge them and one
+    // path would keep two rows after an upgrade (review F-04).
+    tx.execute(
+        "DELETE FROM positions AS legacy WHERE typeof(legacy.path) = 'text'
+           AND EXISTS (SELECT 1 FROM positions AS blob
+                       WHERE typeof(blob.path) = 'blob'
+                         AND blob.path = CAST(legacy.path AS BLOB))",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -500,6 +510,29 @@ mod tests {
         assert!(table_exists(&conn, "positions"));
         assert!(table_exists(&conn, "cache_artifacts"));
         assert!(table_exists(&conn, "meta"));
+    }
+
+    #[test]
+    fn a_save_folds_the_legacy_text_twin() {
+        // 0.7.5 wrote positions as TEXT; SQLite keys TEXT and BLOB separately,
+        // so without folding, one path would own two rows after an upgrade (F-04).
+        let (_dir, conn) = temp_db();
+        conn.execute(
+            "INSERT INTO positions (path, scroll, updated_at) VALUES ('/docs/a.md', 1.0, 1)",
+            [],
+        )
+        .unwrap();
+        let state = State {
+            zoom: 1.0,
+            theme: Some("light".into()),
+            positions: vec![(PathBuf::from("/docs/a.md"), 5.0)],
+        };
+        save_state_at(&conn, &state).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM positions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "the TEXT twin must be folded into the BLOB row");
+        assert_eq!(load_state_at(&conn).unwrap(), Some(state));
     }
 
     #[test]
