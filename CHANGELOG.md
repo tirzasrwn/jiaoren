@@ -45,6 +45,15 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 - Diagram texture caps are defined once (8192 px side, 16 Mpx) and shared by the
   raster and bucket code instead of two drifting copies.
 
+## 0.7.4 — 2026-11-29
+
+### Changed
+
+- Internal cleanup of the justify module, with no visible change: the selection
+  highlight span is a named helper next to the search-match span, the paint test
+  drives `build_words` instead of a copy of its grouping rule, and the word
+  helpers are private.
+
 ## 0.7.3 — 2026-11-28
 
 ### Fixed

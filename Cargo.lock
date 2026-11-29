@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "jiaoren"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "blake3",
