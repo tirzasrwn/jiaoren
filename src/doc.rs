@@ -2074,12 +2074,23 @@ fn collect_reference_definitions(
             continue;
         }
         let target = rest[end + 2..].trim();
-        let url = image_target(target).unwrap_or("");
+        let Some((url, title)) = image_parts(target) else {
+            continue;
+        };
         if id.is_empty() || url.is_empty() {
             continue;
         }
         defs.entry(id).or_insert_with(|| url.to_string());
         taken.insert(i);
+        // A definition without a title may carry it on the next line; claim that
+        // line too so it is not rendered as a stray paragraph (audit P-06).
+        if title.is_empty()
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| image_title(next.trim()).is_some())
+        {
+            taken.insert(i + 1);
+        }
     }
     (defs, taken)
 }
@@ -2210,8 +2221,14 @@ fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> S
             }
         }
         // Autolinks only start at a word boundary; scanning from every
-        // character would be quadratic on a long whitespace-free token.
-        let at_word_start = i == 0 || md[..i].chars().next_back().is_some_and(char::is_whitespace);
+        // character would be quadratic on a long whitespace-free token. GFM:
+        // "beginning of a line, after whitespace, or any of the delimiting
+        // characters *, _, ~, and (" (audit P-08).
+        let at_word_start = i == 0
+            || md[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '*' | '_' | '~' | '('));
         if at_word_start {
             if let Some((len, url)) = autolink_at(rest) {
                 let text = &rest[..len];
@@ -2256,11 +2273,25 @@ fn reference_or_inline(
     };
     let url = refs.get(&normalize_ref(&id))?;
     let text = if image {
-        format!("![{label}]({url})")
+        format!("![{label}]({})", link_destination(url))
     } else {
-        format!("[{label}]({url})")
+        format!("[{label}]({})", link_destination(url))
     };
     Some((text, bang + label_end + 1 + used_after))
+}
+
+/// A rewritten link destination: angle-bracket it when a bare destination would
+/// end early or be invalid (whitespace, parentheses, angle brackets) — audit
+/// P-09. The image path has the same rule in [`file_uri`].
+fn link_destination(url: &str) -> String {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
+    {
+        format!("<{url}>")
+    } else {
+        url.to_string()
+    }
 }
 
 /// A bare `http(s)://`, `www.` or email at the start of `s`: length and target.
@@ -2273,11 +2304,14 @@ fn autolink_at(s: &str) -> Option<(usize, String)> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
             .unwrap_or(s.len());
         let mut text = &s[..end];
-        while text
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
-        {
+        // GFM: trailing `? ! . , : * _ ~` (plus a closing bracket) stay outside
+        // the link.
+        while text.chars().last().is_some_and(|c| {
+            matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '*' | '_' | '~'
+            )
+        }) {
             text = &text[..text.len() - 1];
         }
         if text.len() <= prefix.len() {
@@ -2297,11 +2331,12 @@ fn autolink_at(s: &str) -> Option<(usize, String)> {
     let mut word = &s[..end];
     // Same trailing punctuation as the URL branch: keep sentence punctuation
     // out of the address, and let a sentence-final `a@b.co.` still link.
-    while word
-        .chars()
-        .last()
-        .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
-    {
+    while word.chars().last().is_some_and(|c| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '*' | '_' | '~'
+        )
+    }) {
         word = &word[..word.len() - 1];
     }
     let at = word.find('@')?;
@@ -4360,6 +4395,68 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(out.contains("<a href=\"https://x.test\">"), "{out}");
+        }
+
+        #[test]
+        fn reference_title_on_the_next_line_is_consumed() {
+            let p = prepare(
+                "[foo]: /url\n  \"the title\"\n\nsee [foo]\n",
+                Path::new("/d"),
+            );
+            assert!(
+                p.paragraphs.values().any(|s| s.contains("[foo](/url)")),
+                "{:?}",
+                p.paragraphs
+            );
+            assert!(
+                !p.paragraphs.values().any(|s| s.contains("the title")),
+                "{:?}",
+                p.paragraphs
+            );
+            assert!(!p.markdown.contains("the title"), "{:?}", p.markdown);
+            // A definition that already has a title keeps the next line.
+            let p = prepare("[f]: /u \"t\"\n\"quoted prose\"\n", Path::new("/d"));
+            assert!(
+                p.paragraphs.values().any(|s| s.contains("quoted prose")),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn autolink_after_punctuation() {
+            // GFM 6.9: recognised at the beginning of a line, after whitespace,
+            // or after one of `*`, `_`, `~`, `(`.
+            for (md, want) in [
+                (
+                    "see (https://x.test) here\n",
+                    "[https://x.test](https://x.test)",
+                ),
+                (
+                    "see (www.x.test) here\n",
+                    "[www.x.test](https://www.x.test)",
+                ),
+                ("**https://x.test**\n", "[https://x.test](https://x.test)"),
+            ] {
+                let p = prepare(md, Path::new("/d"));
+                let src = p.paragraphs.values().next().expect("paragraph");
+                assert!(src.contains(want), "{md:?} -> {src:?}");
+            }
+            // `:` is not a GFM delimiter, so this stays literal text.
+            let p = prepare("see:https://x.test\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert_eq!(src, "see:https://x.test");
+        }
+
+        #[test]
+        fn angle_reference_destination_keeps_its_brackets() {
+            let p = prepare("[bar]: <my file.md>\n\nsee [bar]\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert!(src.contains("[bar](<my file.md>)"), "{src:?}");
+            // A destination without spaces is emitted bare.
+            let p = prepare("[baz]: /plain\n\nsee [baz]\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert!(src.contains("[baz](/plain)"), "{src:?}");
         }
 
         #[test]
