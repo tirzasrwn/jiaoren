@@ -3,6 +3,7 @@
 //! code, images and paragraphs.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
@@ -383,9 +384,19 @@ fn open_external(url: &str) -> std::io::Result<()> {
     ))
 }
 
-/// Status text shown while the first-run font download runs.
+/// Status text shown while the first-run font download runs. Test-only: the
+/// app writes into [`App::status_line`] through [`push_font_progress`].
+#[cfg(test)]
 fn font_progress_text(pct: u8) -> String {
-    format!("Downloading FiraCode font… {pct}% (first run only)")
+    let mut out = String::new();
+    push_font_progress(&mut out, pct);
+    out
+}
+
+/// [`font_progress_text`] into a caller-owned buffer, for the per-frame status
+/// line.
+fn push_font_progress(buf: &mut String, pct: u8) {
+    let _ = write!(buf, "Downloading FiraCode font… {pct}% (first run only)");
 }
 
 /// Failure line, naming whatever font the window actually kept.
@@ -451,7 +462,7 @@ fn show_progress(ctx: &egui::Context, text: &str) {
 /// Plain bottom-left `/query` line: monospace, on the same solid chip as the
 /// status so it stays legible over the document, with a blinking block cursor
 /// at the end and the query tail shown when the line is longer than the window.
-fn prompt_area(ctx: &egui::Context, text: String) {
+fn prompt_area(ctx: &egui::Context, text: &str) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("jiaoren-search-line"))
         .order(egui::Order::Middle)
@@ -478,12 +489,12 @@ fn prompt_area(ctx: &egui::Context, text: String) {
                     // the query tail, so the caret at the end stays visible.
                     let (prefix, body) = match text.strip_prefix('/') {
                         Some(body) => ("/", body),
-                        None => ("", text.as_str()),
+                        None => ("", text),
                     };
-                    let shown = format!(
-                        "{prefix}{}",
-                        tail_within(body, max_width - measure(prefix), &measure)
-                    );
+                    let tail = tail_within(body, max_width - measure(prefix), &measure);
+                    let mut shown = String::with_capacity(prefix.len() + tail.len());
+                    shown.push_str(prefix);
+                    shown.push_str(&tail);
                     // A block cursor after the query, blinking like a terminal.
                     let cell = measure("M");
                     let line = ui.add(
@@ -841,6 +852,9 @@ pub(crate) struct App {
     download_status: Option<String>,
     /// Debounced disk write for the in-memory prefs.
     prefs_save: crate::prefs::SaveDebounce,
+    /// Reused buffer for the per-frame status/progress chip, so a steady view
+    /// allocates nothing to draw its own status line.
+    status_line: String,
 }
 
 impl App {
@@ -1060,6 +1074,7 @@ impl App {
             download_rx: Some(download_rx),
             download_status: None,
             prefs_save: crate::prefs::SaveDebounce::default(),
+            status_line: String::new(),
         }
     }
 
@@ -1292,11 +1307,17 @@ impl App {
             self.scroll_max.y,
             self.pad.map_or(0.0, |p| p.y),
         ) {
-            show_progress(ctx, &format!("{pct}%"));
+            self.status_line.clear();
+            let _ = write!(self.status_line, "{pct}%");
+            show_progress(ctx, &self.status_line);
         }
         if self.search.borrow().is_open() {
-            let line = format!("/{}", self.search.borrow().query());
-            prompt_area(ctx, line);
+            // One reused buffer: the command line is drawn every frame while the
+            // prompt is open, and a fresh `format!` per frame is pure waste.
+            self.status_line.clear();
+            self.status_line.push('/');
+            self.status_line.push_str(self.search.borrow().query());
+            prompt_area(ctx, &self.status_line);
             return;
         }
         if let Some(text) = self.search.borrow().state.status_text() {
@@ -1306,15 +1327,19 @@ impl App {
         // Active downloads beat transient clipboard/ready messages: the user
         // should always see a running download's percentage.
         if let Some(text) = &self.download_status {
-            let line = match self.font_progress {
-                Some(pct) => format!("{text} · {}", font_progress_text(pct)),
-                None => text.clone(),
-            };
-            show_status(ctx, &line);
+            self.status_line.clear();
+            self.status_line.push_str(text);
+            if let Some(pct) = self.font_progress {
+                self.status_line.push_str(" · ");
+                push_font_progress(&mut self.status_line, pct);
+            }
+            show_status(ctx, &self.status_line);
             return;
         }
         if let Some(pct) = self.font_progress {
-            show_status(ctx, &font_progress_text(pct));
+            self.status_line.clear();
+            push_font_progress(&mut self.status_line, pct);
+            show_status(ctx, &self.status_line);
             return;
         }
         if let Some(status) = &self.status {

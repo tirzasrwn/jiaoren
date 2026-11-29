@@ -2,6 +2,7 @@
 //! `h`/`l`, navigated with `j`/`k`, jumped to with Enter/Space.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::doc::TocEntry;
 use crate::mermaid::Theme;
@@ -23,6 +24,9 @@ pub(crate) struct TocState {
     initialized: bool,
     /// Ask the next paint to reveal the selected row.
     scroll_to_selected: bool,
+    /// Visible text per heading id. The overlay repaints every row each frame
+    /// and stripping inline markup is the expensive part, so it runs once.
+    plain: std::collections::HashMap<String, Rc<str>>,
 }
 
 impl TocState {
@@ -143,26 +147,54 @@ impl TocState {
         self.open = false;
     }
 
-    /// TOC indices currently on screen, in document order.
+    /// TOC indices currently on screen, in document order. One pass with an
+    /// ancestor stack: checking each index against every earlier heading was
+    /// O(n²) per call, and callers ask for this on every frame and every move.
     pub(crate) fn visible(&self, toc: &[TocEntry]) -> Vec<usize> {
-        (0..toc.len())
-            .filter(|&i| toc[i].level <= MAX_DEPTH && !self.hidden(toc, i))
-            .collect()
+        let mut out = Vec::new();
+        let mut ancestors: Vec<(u8, usize)> = Vec::new();
+        for (index, entry) in toc.iter().enumerate() {
+            while ancestors
+                .last()
+                .is_some_and(|&(level, _)| level >= entry.level)
+            {
+                ancestors.pop();
+            }
+            let hidden = ancestors
+                .iter()
+                .any(|&(_, parent)| self.collapsed.contains(&parent));
+            if entry.level <= MAX_DEPTH && !hidden {
+                out.push(index);
+            }
+            ancestors.push((entry.level, index));
+        }
+        out
     }
 
-    fn hidden(&self, toc: &[TocEntry], index: usize) -> bool {
-        let mut level = toc[index].level;
-        let mut j = index;
-        while j > 0 {
-            j -= 1;
-            if toc[j].level < level {
-                if self.collapsed.contains(&j) {
-                    return true;
-                }
-                level = toc[j].level;
+    /// [`Self::has_children`] for every index, in one O(n) pass, for the paint
+    /// loop that needs the flag for every visible row.
+    fn children_flags(toc: &[TocEntry]) -> Vec<bool> {
+        let n = toc.len();
+        // `end[i]`: first later index whose level is <= `toc[i].level`, i.e. the
+        // end of the block of deeper headings that belongs to `i`.
+        let mut end = vec![n; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..n {
+            while stack
+                .last()
+                .is_some_and(|&top| toc[i].level <= toc[top].level)
+            {
+                end[stack.pop().unwrap_or(i)] = i;
             }
+            stack.push(i);
         }
-        false
+        // Prefix count of headings shallow enough to appear in the index, so
+        // "the block contains a visible descendant" is a subtraction.
+        let mut shallow = vec![0usize; n + 1];
+        for i in 0..n {
+            shallow[i + 1] = shallow[i] + usize::from(toc[i].level <= MAX_DEPTH);
+        }
+        (0..n).map(|i| shallow[end[i]] > shallow[i + 1]).collect()
     }
 
     /// Move the selection by `delta` rows within the visible list.
@@ -275,6 +307,7 @@ pub(crate) fn draw(
                     ui.set_width(screen.width());
                     ui.set_height(screen.height() - 20.0);
                     let visible = state.visible(toc);
+                    let children = TocState::children_flags(toc);
                     egui::ScrollArea::vertical()
                         // Wheel-only list: the bar itself is visual noise and
                         // its thumb clips against the window edge.
@@ -293,7 +326,7 @@ pub(crate) fn draw(
                             }
                             for &index in &visible {
                                 let entry = &toc[index];
-                                let has_children = state.has_children(toc, index);
+                                let has_children = children.get(index).copied().unwrap_or(false);
                                 let collapsed = state.collapsed.contains(&index);
                                 let marker = if has_children {
                                     if collapsed {
@@ -304,11 +337,24 @@ pub(crate) fn draw(
                                 } else {
                                     " "
                                 };
-                                let indent = "  ".repeat((entry.level - 1) as usize);
-                                let indent_chars = indent.chars().count() as f32;
-                                let plain = crate::justify::search_text(&entry.text);
-                                let text = format!("{indent}{marker} {plain}");
-                                let text_chars = text.chars().count() as f32;
+                                // Two spaces per level, built into the row text
+                                // instead of a throwaway String.
+                                let indent_chars = 2.0 * f32::from(entry.level.saturating_sub(1));
+                                let plain = match state.plain.get(&entry.id) {
+                                    Some(text) => Rc::clone(text),
+                                    None => {
+                                        let text: Rc<str> =
+                                            Rc::from(crate::justify::search_text(&entry.text));
+                                        state.plain.insert(entry.id.clone(), Rc::clone(&text));
+                                        text
+                                    }
+                                };
+                                let text = format!(
+                                    "{:width$}{marker} {plain}",
+                                    "",
+                                    width = 2 * usize::from(entry.level.saturating_sub(1))
+                                );
+                                let text_chars = indent_chars + 2.0 + plain.chars().count() as f32;
                                 // Painted row: square selection box, no outline.
                                 // Fixed size: document zoom must not inflate
                                 // the index.
@@ -488,6 +534,66 @@ mod tests {
             let mut state = TocState::default();
             state.toggle_open(&toc, &ys(&[0.0, 100.0]), 150.0);
             assert_eq!(state.selected, 0);
+        }
+
+        /// The pre-optimisation rule: walk every earlier heading per index.
+        fn brute_hidden(state: &TocState, toc: &[TocEntry], index: usize) -> bool {
+            let mut level = toc[index].level;
+            let mut j = index;
+            while j > 0 {
+                j -= 1;
+                if toc[j].level < level {
+                    if state.collapsed.contains(&j) {
+                        return true;
+                    }
+                    level = toc[j].level;
+                }
+            }
+            false
+        }
+
+        #[test]
+        fn one_pass_visibility_matches_the_ancestor_walk() {
+            for levels in [
+                vec![1u8, 2, 3, 4, 2, 1],
+                vec![1, 1, 1],
+                vec![2, 1, 2, 3, 2],
+                vec![1, 2, 2, 3, 4, 1, 3],
+            ] {
+                let toc: Vec<TocEntry> = levels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &level)| entry(level, &format!("h{i}")))
+                    .collect();
+                for folds in [vec![], vec![0], vec![1], vec![0, 1]] {
+                    let state = TocState {
+                        collapsed: folds.iter().copied().collect(),
+                        ..TocState::default()
+                    };
+                    let want: Vec<usize> = (0..toc.len())
+                        .filter(|&i| toc[i].level <= MAX_DEPTH && !brute_hidden(&state, &toc, i))
+                        .collect();
+                    assert_eq!(
+                        state.visible(&toc),
+                        want,
+                        "levels {levels:?}, folds {folds:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn bulk_children_flags_match_the_single_lookup() {
+            let toc = doc();
+            let flags = TocState::children_flags(&toc);
+            let state = TocState::default();
+            for (index, flag) in flags.iter().enumerate() {
+                assert_eq!(
+                    *flag,
+                    state.has_children(&toc, index),
+                    "index {index} disagrees"
+                );
+            }
         }
 
         #[test]

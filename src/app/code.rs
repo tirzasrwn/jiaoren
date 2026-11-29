@@ -74,6 +74,9 @@ fn prune_stale_layouts<V>(layouts: &mut HashMap<CodeLayoutKey, V>, current: &Cod
 struct CodeLayout {
     rows: Vec<Row>,
     spans: Vec<(usize, usize)>,
+    /// Byte offset of every source line, so a row can be sliced without
+    /// collecting the block's lines again each frame.
+    line_starts: Vec<usize>,
     cell: f32,
     gutter: f32,
     width: f32,
@@ -159,7 +162,8 @@ impl CodeUi {
             let pad = row_h * 0.5;
             let top_pad = code_top_pad(row_h, self.zoom);
             let cell = line_width(ui, "M", &mono);
-            let line_count = code_lines(&spec.text).len();
+            let spans = code_line_spans(&spec.text);
+            let line_count = spans.len();
             // The number column plus one cell of gap; the text starts after it.
             let gutter = gutter_width(line_count, cell);
             // Leave the right padding inside the column so glyphs never spill
@@ -172,7 +176,8 @@ impl CodeUi {
                 key.clone(),
                 CodeLayout {
                     rows,
-                    spans: code_line_spans(&spec.text),
+                    spans,
+                    line_starts: line_byte_starts(&spec.text),
                     cell,
                     gutter,
                     width,
@@ -211,15 +216,15 @@ impl CodeUi {
             return;
         }
         // Per-line work only for blocks that actually paint, and only when a
-        // search or selection can produce a mark at all.
-        let lines = code_lines(&spec.text);
+        // search or selection can produce a mark at all. The line spans come
+        // from the cached layout, so no per-frame pass over the whole block.
         let line_marks = if ranges.is_empty() {
             Vec::new()
         } else {
-            line_highlights(&spec.text, &ranges, current)
+            line_highlights_in(spans, &ranges, current)
         };
         let sel_marks = match selection {
-            Some(range) => line_highlights(&spec.text, &[range], None),
+            Some(range) => line_highlights_in(spans, &[range], None),
             None => Vec::new(),
         };
         let painter = ui.painter().clone();
@@ -256,8 +261,11 @@ impl CodeUi {
         let text_left = rect.left() + pad + gutter;
         let mut chars = Vec::new();
         for (row_index, row) in rows.iter().enumerate() {
-            let source = lines.get(row.line).copied().unwrap_or("");
-            let text: String = source.chars().skip(row.start).take(row.len).collect();
+            let line_start = layout.line_starts.get(row.line).copied().unwrap_or(0);
+            let text = spec
+                .text
+                .get(line_start + row.byte..line_start + row.byte + row.byte_len)
+                .unwrap_or("");
             let pos = egui::Pos2::new(text_left, rect.top() + top_pad + row_index as f32 * row_h);
             // The number sits on the first visual row of its source line only;
             // wrapped continuations keep an empty gutter.
@@ -270,8 +278,8 @@ impl CodeUi {
             // Selection first, then search hits, both behind the glyphs.
             let row_sel = sel_marks.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, _) in &clip_marks(row_sel, row) {
-                let x = pos.x + line_width(ui, &prefix(&text, mark_start), &mono);
-                let w = line_width(ui, &slice(&text, mark_start, mark_end), &mono);
+                let x = pos.x + line_width(ui, &prefix(text, mark_start), &mono);
+                let w = line_width(ui, &slice(text, mark_start, mark_end), &mono);
                 painter.rect_filled(
                     egui::Rect::from_min_size(egui::Pos2::new(x, pos.y), egui::vec2(w, row_h)),
                     0.0,
@@ -280,8 +288,8 @@ impl CodeUi {
             }
             let row_marks = line_marks.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, is_current) in &clip_marks(row_marks, row) {
-                let x = pos.x + line_width(ui, &prefix(&text, mark_start), &mono);
-                let w = line_width(ui, &slice(&text, mark_start, mark_end), &mono);
+                let x = pos.x + line_width(ui, &prefix(text, mark_start), &mono);
+                let w = line_width(ui, &slice(text, mark_start, mark_end), &mono);
                 let fill = if is_current { current_fill } else { other_fill };
                 painter.rect_filled(
                     egui::Rect::from_min_size(egui::Pos2::new(x, pos.y), egui::vec2(w, row_h)),
@@ -292,7 +300,7 @@ impl CodeUi {
             if text.is_empty() {
                 continue; // the row is still reserved by `height`
             }
-            let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), mono.clone(), color));
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), mono.clone(), color));
             let line_w = galley.size().x.max(1.0);
             chars.push(crate::justify::CharSpan {
                 start: spans.get(row.line).map_or(0, |&(start, _)| start) + row.start,
@@ -364,21 +372,39 @@ pub(crate) fn wrap_line(
     rows
 }
 
-/// One painted visual row: which source line it belongs to and the char range
-/// within that line.
+/// One painted visual row: which source line it belongs to, its char range
+/// (search hits and selection are char-based) and the same range in bytes, so
+/// painting can borrow a `&str` slice instead of collecting a `String`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub line: usize,
     pub start: usize,
     pub len: usize,
+    pub byte: usize,
+    pub byte_len: usize,
 }
 
 /// Visual rows for a whole code block, in paint order.
 pub(crate) fn layout_rows(text: &str, max_width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<Row> {
     let mut rows = Vec::new();
     for (line, body) in text.split('\n').enumerate() {
+        // Byte offset of every char boundary, plus the line end. Built once per
+        // line at layout time so each row can borrow its own slice later.
+        let boundaries: Vec<usize> = body
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(body.len()))
+            .collect();
         for (start, len) in wrap_line(body, max_width, measure) {
-            rows.push(Row { line, start, len });
+            let byte = boundaries.get(start).copied().unwrap_or(body.len());
+            let end = boundaries.get(start + len).copied().unwrap_or(body.len());
+            rows.push(Row {
+                line,
+                start,
+                len,
+                byte,
+                byte_len: end.saturating_sub(byte),
+            });
         }
     }
     rows
@@ -436,13 +462,24 @@ fn code_line_spans(text: &str) -> Vec<(usize, usize)> {
 /// Highlight ranges for each code line: `(start, end, is_current)` in local
 /// chars. A range crossing a newline is clipped to each line and resumes on the
 /// next, so a cross-line match highlights the remainder per line.
+#[cfg(test)]
 pub(crate) fn line_highlights(
     text: &str,
     ranges: &[(usize, usize)],
     current: Option<usize>,
 ) -> Vec<Vec<(usize, usize, bool)>> {
+    line_highlights_in(&code_line_spans(text), ranges, current)
+}
+
+/// [`line_highlights`] with the block's precomputed char spans, so the paint
+/// path does not rescan every line of the block each frame.
+fn line_highlights_in(
+    spans: &[(usize, usize)],
+    ranges: &[(usize, usize)],
+    current: Option<usize>,
+) -> Vec<Vec<(usize, usize, bool)>> {
     let mut out = Vec::new();
-    for (line_start, line_len) in code_line_spans(text) {
+    for &(line_start, line_len) in spans {
         let line_end = line_start + line_len;
         let mut local = Vec::new();
         for (index, &(start, end)) in ranges.iter().enumerate() {
@@ -479,7 +516,20 @@ fn line_width(ui: &egui::Ui, text: &str, mono: &egui::FontId) -> f32 {
     })
 }
 
+/// Byte offset of every source line in `text`.
+fn line_byte_starts(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        out.push(at);
+        at += line.len() + 1;
+    }
+    out
+}
+
 /// The laid-out lines of a code block: spaces and line breaks stay verbatim.
+/// Test-only since the paint path slices `Row`'s byte range directly.
+#[cfg(test)]
 pub(crate) fn code_lines(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
@@ -561,17 +611,23 @@ mod tests {
                     Row {
                         line: 0,
                         start: 0,
-                        len: 3
+                        len: 3,
+                        byte: 0,
+                        byte_len: 3
                     },
                     Row {
                         line: 0,
                         start: 3,
-                        len: 3
+                        len: 3,
+                        byte: 3,
+                        byte_len: 3
                     },
                     Row {
                         line: 1,
                         start: 0,
-                        len: 1
+                        len: 1,
+                        byte: 0,
+                        byte_len: 1
                     },
                 ]
             );
@@ -583,12 +639,16 @@ mod tests {
                     Row {
                         line: 0,
                         start: 0,
-                        len: 1
+                        len: 1,
+                        byte: 0,
+                        byte_len: 1
                     },
                     Row {
                         line: 1,
                         start: 0,
-                        len: 0
+                        len: 0,
+                        byte: 0,
+                        byte_len: 0
                     },
                 ]
             );
@@ -656,6 +716,8 @@ mod tests {
                 line: 0,
                 start: 3,
                 len: 3,
+                byte: 3,
+                byte_len: 3,
             };
             assert_eq!(
                 clip_marks(&[(1, 5, false), (4, 6, true), (8, 9, true)], &row),

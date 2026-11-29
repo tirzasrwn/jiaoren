@@ -33,10 +33,10 @@ pub(crate) struct TableUi {
     /// frame's rects. Identical tables share an id, so the occurrence is part
     /// of the key or they would fight over one entry.
     hover: RowHover,
-    /// Measured row heights per table id and occurrence. egui's Grid paints
+    /// Measured row heights per table id, then occurrence. egui's Grid paints
     /// its row colour with a hard-coded 2 px radius, so tables paint their own
     /// square fills from the previous frame's heights instead.
-    row_heights: HashMap<(String, usize), Vec<f32>>,
+    row_heights: HashMap<String, HashMap<usize, Vec<f32>>>,
     /// Document zoom, so grid spacing and minimum widths shrink with the text.
     zoom: f32,
 }
@@ -110,9 +110,12 @@ impl TableUi {
         let texts = cell_texts(&mut self.cell_texts, id, spec, ncols);
         // A distinct id per occurrence so two identical tables never share state.
         let grid_id = ui.id().with(("mdtable", id, occurrence));
-        let dark = ui.visuals().dark_mode;
-        let height_key = (id.to_string(), occurrence);
-        let prev_heights: &[f32] = self.row_heights.get(&height_key).map_or(&[], Vec::as_slice);
+        let fills = table_fills(ui.visuals().dark_mode);
+        let prev_heights: &[f32] = self
+            .row_heights
+            .get(id)
+            .and_then(|by_occurrence| by_occurrence.get(&occurrence))
+            .map_or(&[], Vec::as_slice);
         let table_width = widths.iter().sum::<f32>() + spacing * (ncols.saturating_sub(1)) as f32;
         // One hover fill only: a live selection owns the visual.
         let selecting = search.selection.dragging || search.selection.is_active();
@@ -147,7 +150,7 @@ impl TableUi {
                         prev_heights.first().copied(),
                         0,
                         hovered,
-                        dark,
+                        &fills,
                     );
                     for i in 0..ncols {
                         let cell = spec.header.get(i).map_or("", String::as_str);
@@ -206,7 +209,7 @@ impl TableUi {
                             prev_heights.get(row_index).copied(),
                             row_index,
                             hovered,
-                            dark,
+                            &fills,
                         );
                         for i in 0..ncols {
                             let cell = row.get(i).map_or("", String::as_str);
@@ -265,7 +268,7 @@ impl TableUi {
                     ),
                     egui::vec2(icon_size, icon_size),
                 );
-                let (_, header_fill) = table_fills(dark);
+                let header_fill = fills.header;
                 let mut clicked = false;
                 let (button, control) = super::widgets::copy_button_at(
                     ui,
@@ -293,7 +296,15 @@ impl TableUi {
                 .iter()
                 .zip(prev_heights)
                 .any(|(a, b)| (a - b).abs() > 0.5);
-        self.row_heights.insert(height_key, frame_heights);
+        match self.row_heights.get_mut(id) {
+            Some(by_occurrence) => {
+                by_occurrence.insert(occurrence, frame_heights);
+            }
+            None => {
+                self.row_heights
+                    .insert(id.to_string(), HashMap::from([(occurrence, frame_heights)]));
+            }
+        }
         if changed {
             ui.ctx().request_repaint();
         }
@@ -414,7 +425,7 @@ pub(crate) fn table_pad(row_height: f32) -> f32 {
 /// and would lower the body-text contrast to 3.69:1. `crust` (#dce0e8) is
 /// lighter and reaches 6.04:1. The dark theme's `surface1` already passes AA
 /// at 5.59:1.
-fn table_fills(dark: bool) -> (egui::Color32, egui::Color32) {
+fn table_fills(dark: bool) -> Fills {
     let theme = if dark {
         crate::mermaid::Theme::Dark
     } else {
@@ -422,55 +433,99 @@ fn table_fills(dark: bool) -> (egui::Color32, egui::Color32) {
     };
     let p = crate::theme::palette(theme);
     let header = if dark { p.surface1 } else { p.crust };
-    (p.surface0.into(), header.into())
+    Fills {
+        row: p.surface0.into(),
+        header: header.into(),
+        // Latte's surface2 would drop body text on the header to 3.69:1, so the
+        // light header hovers with surface1; Macchiato's header is already
+        // surface1, so its hover uses surface2 to stay visible.
+        hover_row: p.surface1.into(),
+        hover_header: if dark {
+            p.surface2.into()
+        } else {
+            p.surface1.into()
+        },
+    }
+}
+
+/// The fills one table paints, derived once per table per frame.
+pub(crate) struct Fills {
+    row: egui::Color32,
+    header: egui::Color32,
+    hover_row: egui::Color32,
+    hover_header: egui::Color32,
+}
+
+impl Fills {
+    fn for_row(&self, row_index: usize) -> egui::Color32 {
+        if row_index == 0 {
+            self.header
+        } else {
+            self.row
+        }
+    }
+
+    fn for_row_hover(&self, row_index: usize) -> egui::Color32 {
+        if row_index == 0 {
+            self.hover_header
+        } else {
+            self.hover_row
+        }
+    }
 }
 
 /// Background fill for `row_index`: the header row, then `surface0` for every
-/// data row, so the table reads as one block distinct from `base`.
-fn row_fill(dark: bool, row_index: usize) -> Option<egui::Color32> {
-    let (body, header) = table_fills(dark);
-    if row_index == 0 {
-        Some(header)
-    } else {
-        Some(body)
-    }
+/// data row, so the table reads as one block distinct from `base`. Test-only:
+/// `show` derives a [`Fills`] once and indexes it per row.
+#[cfg(test)]
+fn row_fill(dark: bool, row_index: usize) -> egui::Color32 {
+    table_fills(dark).for_row(row_index)
 }
 
 /// Hover fill for a table row. Data rows use `surface1`. The header uses
 /// `surface1` in the light theme too: Latte's `surface2` would drop the body
 /// text to 3.69:1, below AA, while `surface1` stays at 6.04:1. In Macchiato the
 /// header normally is `surface1`, so hover uses `surface2` to stay visible.
+#[cfg(test)]
 pub(crate) fn row_fill_hover(dark: bool, row_index: usize) -> egui::Color32 {
-    let theme = if dark {
-        crate::mermaid::Theme::Dark
-    } else {
-        crate::mermaid::Theme::Light
-    };
-    let p = crate::theme::palette(theme);
-    if row_index == 0 && dark {
-        p.surface2.into()
-    } else {
-        p.surface1.into()
-    }
+    table_fills(dark).for_row_hover(row_index)
 }
 
-/// Hover state per table id and occurrence.
+/// Hover state per table id, then occurrence. Nested so the per-frame lookup
+/// borrows both keys instead of building an owned `(String, usize)`.
 #[derive(Default)]
 pub(crate) struct RowHover {
-    rows: HashMap<(String, usize), usize>,
+    rows: HashMap<String, HashMap<usize, usize>>,
 }
 
 impl RowHover {
     pub(crate) fn get(&self, id: &str, occurrence: usize) -> Option<usize> {
-        self.rows.get(&(id.to_string(), occurrence)).copied()
+        self.rows.get(id)?.get(&occurrence).copied()
     }
 
     pub(crate) fn set(&mut self, id: &str, occurrence: usize, row: usize) {
-        self.rows.insert((id.to_string(), occurrence), row);
+        match self.rows.get_mut(id) {
+            Some(by_occurrence) => {
+                by_occurrence.insert(occurrence, row);
+            }
+            None => {
+                self.rows
+                    .insert(id.to_string(), HashMap::from([(occurrence, row)]));
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self, id: &str, occurrence: usize) {
-        self.rows.remove(&(id.to_string(), occurrence));
+        let empty = match self.rows.get_mut(id) {
+            Some(by_occurrence) => {
+                by_occurrence.remove(&occurrence);
+                by_occurrence.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.rows.remove(id);
+        }
     }
 }
 
@@ -662,15 +717,12 @@ fn paint_row_fill(
     height: Option<f32>,
     row: usize,
     hovered: Option<usize>,
-    dark: bool,
+    fills: &Fills,
 ) {
     let height = height.unwrap_or_else(|| ui.text_style_height(&egui::TextStyle::Body) * 1.2);
     let fill = match hovered {
-        Some(hover) if hover == row => Some(row_fill_hover(dark, row)),
-        _ => row_fill(dark, row),
-    };
-    let Some(fill) = fill else {
-        return;
+        Some(hover) if hover == row => fills.for_row_hover(row),
+        _ => fills.for_row(row),
     };
     let left = ui.cursor().min.x;
     let rect = egui::Rect::from_min_size(
@@ -866,24 +918,24 @@ mod tests {
         #[test]
         fn table_fills_use_surface0_rows_and_theme_header() {
             let hex = |c: egui::Color32| crate::theme::Rgb(c.r(), c.g(), c.b()).to_hex();
-            let (row, header) = table_fills(false);
-            assert_eq!(hex(row), "#ccd0da");
-            assert_eq!(hex(header), "#dce0e8");
-            let (row, header) = table_fills(true);
-            assert_eq!(hex(row), "#363a4f");
-            assert_eq!(hex(header), "#494d64");
+            let light = table_fills(false);
+            assert_eq!(hex(light.row), "#ccd0da");
+            assert_eq!(hex(light.header), "#dce0e8");
+            let dark = table_fills(true);
+            assert_eq!(hex(dark.row), "#363a4f");
+            assert_eq!(hex(dark.header), "#494d64");
         }
 
         #[test]
         fn row_fill_maps_header_then_surface0_for_every_data_row() {
             let hex = |c: egui::Color32| crate::theme::Rgb(c.r(), c.g(), c.b()).to_hex();
             let l = |s: &str| Some(s.to_string());
-            let light: Vec<_> = (0..=3).map(|r| row_fill(false, r).map(hex)).collect();
+            let light: Vec<_> = (0..=3).map(|r| Some(hex(row_fill(false, r)))).collect();
             assert_eq!(
                 light,
                 [l("#dce0e8"), l("#ccd0da"), l("#ccd0da"), l("#ccd0da")]
             );
-            let dark: Vec<_> = (0..=3).map(|r| row_fill(true, r).map(hex)).collect();
+            let dark: Vec<_> = (0..=3).map(|r| Some(hex(row_fill(true, r)))).collect();
             assert_eq!(
                 dark,
                 [l("#494d64"), l("#363a4f"), l("#363a4f"), l("#363a4f")]

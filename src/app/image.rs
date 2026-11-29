@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -133,7 +134,9 @@ enum LoadState {
 
 /// Shared, interior-mutable state backing the `<mdimg>` render path.
 pub(crate) struct ImageUi {
-    images: HashMap<String, ImageSpec>,
+    /// Specs are shared, so the draw path can keep one for the frame without
+    /// copying its three strings per image per frame.
+    images: HashMap<String, Rc<ImageSpec>>,
     /// Decoded RGBA sources keyed by `(id, mtime)`, kept so popup zoom can
     /// re-resize without re-reading the file. Bounded by `MAX_SOURCE_BYTES`.
     sources: HashMap<ImageKey, Arc<RgbaImage>>,
@@ -184,6 +187,10 @@ pub(crate) struct ImageUi {
 impl ImageUi {
     pub(crate) fn new(images: HashMap<String, ImageSpec>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let images = images
+            .into_iter()
+            .map(|(id, spec)| (id, Rc::new(spec)))
+            .collect();
         let mut ui = ImageUi {
             images,
             sources: HashMap::new(),
@@ -225,7 +232,10 @@ impl ImageUi {
     /// Drop all per-document decode state on reload. Running workers keep their
     /// slot until they report; stale results are discarded in `poll`.
     pub(crate) fn reset(&mut self, images: HashMap<String, ImageSpec>) {
-        self.images = images;
+        self.images = images
+            .into_iter()
+            .map(|(id, spec)| (id, Rc::new(spec)))
+            .collect();
         self.sources.clear();
         self.source_order.clear();
         self.touched_sources.clear();
@@ -623,6 +633,8 @@ impl ImageUi {
         self.evict_version(key);
 
         if let Some(msg) = self.failures.get(key) {
+            // This copy is only for the popup, which keeps the message while it
+            // paints; the inline path pre-checks the map and borrows.
             return LoadState::Failed(msg.clone());
         }
         if let Some(entry) = self.textures.get(key).cloned() {
