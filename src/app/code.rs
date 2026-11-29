@@ -314,8 +314,12 @@ impl CodeUi {
             // Selection first, then search hits, both behind the glyphs.
             let row_sel = marks.selection.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, _) in &clip_marks(row_sel, row) {
-                let x = pos.x + line_width(ui, &prefix(text, mark_start), mono);
-                let w = line_width(ui, &slice(text, mark_start, mark_end), mono);
+                let x = pos.x + line_width(ui, &text[..byte_at(text, mark_start)], mono);
+                let w = line_width(
+                    ui,
+                    &text[byte_at(text, mark_start)..byte_at(text, mark_end)],
+                    mono,
+                );
                 painter.rect_filled(
                     egui::Rect::from_min_size(
                         egui::Pos2::new(x, pos.y),
@@ -327,8 +331,12 @@ impl CodeUi {
             }
             let row_marks = marks.hits.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, is_current) in &clip_marks(row_marks, row) {
-                let x = pos.x + line_width(ui, &prefix(text, mark_start), mono);
-                let w = line_width(ui, &slice(text, mark_start, mark_end), mono);
+                let x = pos.x + line_width(ui, &text[..byte_at(text, mark_start)], mono);
+                let w = line_width(
+                    ui,
+                    &text[byte_at(text, mark_start)..byte_at(text, mark_end)],
+                    mono,
+                );
                 let fill = if is_current { current_fill } else { other_fill };
                 painter.rect_filled(
                     egui::Rect::from_min_size(
@@ -558,17 +566,13 @@ fn line_highlights_in(
     out
 }
 
-/// The first `count` chars of `text`.
-fn prefix(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
-}
-
-/// `count` chars of `text` starting at `start`.
-fn slice(text: &str, start: usize, end: usize) -> String {
-    text.chars()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .collect()
+/// Byte offset of char `count` in `text`, or its length once `count` runs past
+/// the end. Highlight marks are char offsets; accepting the `&str` slice here
+/// keeps the measurement allocation-free.
+fn byte_at(text: &str, count: usize) -> usize {
+    text.char_indices()
+        .nth(count)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 /// Width of `text` in the code font, for prefix/substring highlight offsets.
@@ -644,9 +648,21 @@ mod tests {
 
     mod layout {
         use super::super::{
-            clip_marks, code_line_spans, code_lines, code_top_pad, content_width, gutter_width,
-            layout_rows, line_highlights, wrap_line, Row,
+            byte_at, clip_marks, code_line_spans, code_lines, code_top_pad, content_width,
+            gutter_width, layout_rows, line_highlights, wrap_line, Row,
         };
+
+        #[test]
+        fn byte_at_maps_char_offsets_to_byte_boundaries() {
+            assert_eq!(byte_at("abc", 0), 0);
+            assert_eq!(byte_at("abc", 2), 2);
+            // Past the end is the string length, never a panic.
+            assert_eq!(byte_at("abc", 9), 3);
+            // Two- and three-byte scalars: char 1 starts at byte 2, char 2 at 5.
+            assert_eq!(byte_at("é東x", 1), 2);
+            assert_eq!(byte_at("é東x", 2), 5);
+            assert_eq!(byte_at("é東x", 3), 6);
+        }
 
         #[test]
         fn wrap_line_splits_on_width_in_chars() {

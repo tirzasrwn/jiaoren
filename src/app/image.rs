@@ -25,8 +25,10 @@ use super::{catch_worker, lock, MAX_WORKERS};
 
 /// Texture cache key: the extracted image id plus its file modification time
 /// (nanoseconds since the epoch, `None` when the file is missing). A changed
-/// file therefore gets a new key and reloads.
-type ImageKey = (String, Option<u128>);
+/// file therefore gets a new key and reloads. The id is shared (`Arc<str>`) so
+/// the draw path can keep one for the frame with a refcount bump instead of
+/// copying the id per image per frame.
+type ImageKey = (Arc<str>, Option<u128>);
 
 /// Hard limits for decoding untrusted image files: at most 12k pixels per side
 /// and 256 MiB of decoder allocations. A crafted huge PNG fails to a red error
@@ -358,6 +360,9 @@ impl ImageUi {
         match spawned {
             Ok(_) => self.active_workers += 1,
             Err(e) => {
+                // No worker will report for this job: drop its marker or `poll`
+                // keeps asking for a 50 ms repaint for the rest of the session.
+                self.pending.remove(&fail_key);
                 self.failures
                     .insert(fail_key, format!("spawn image worker: {e}"));
             }
@@ -681,7 +686,7 @@ impl ImageUi {
     /// True while `key` is still the on-disk version of an image in this
     /// document. Results from workers started before a reload are dropped.
     fn key_is_current(&self, key: &ImageKey) -> bool {
-        self.keys.get(&key.0) == Some(key)
+        self.keys.get(&*key.0) == Some(key)
     }
 
     /// Cache key for `id`, from the map [`Self::refresh_keys`] keeps current.
@@ -713,10 +718,10 @@ impl ImageUi {
     /// changed. The draw path calls this for every image every frame, and the
     /// eviction is five whole-container scans.
     fn evict_version(&mut self, key: &ImageKey) {
-        if self.live.get(&key.0) == Some(key) {
+        if self.live.get(&*key.0) == Some(key) {
             return;
         }
-        self.live.insert(key.0.clone(), key.clone());
+        self.live.insert(key.0.to_string(), key.clone());
         self.evict_other_versions(key);
     }
 
@@ -841,7 +846,7 @@ fn image_cache_key(id: &str, mtime: Option<SystemTime>) -> ImageKey {
     let stamp = mtime
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos());
-    (id.to_string(), stamp)
+    (Arc::from(id), stamp)
 }
 
 fn key_for(id: &str, spec: &ImageSpec) -> ImageKey {
