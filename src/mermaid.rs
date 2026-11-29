@@ -331,7 +331,9 @@ fn chromium_command(chromium: &Path, html: &Path, sandbox: bool) -> Command {
         .arg("--host-resolver-rules=MAP * ~NOTFOUND")
         .arg("--dump-dom")
         .arg("--virtual-time-budget=5000")
-        .arg(format!("file://{}", html.display()));
+        // The cache directory can carry a `#`/`?`/`%`; escape it like the
+        // mermaid.js URL, or Chromium loads a different path (IO-03).
+        .arg(format!("file://{}", file_url(html)));
     if !sandbox {
         cmd.arg("--no-sandbox");
     }
@@ -715,13 +717,19 @@ fn managed_mermaid_js(cache_dir: &Path) -> PathBuf {
 static MERMAID_DOWNLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Verify `path` against `expected`, removing a mismatch so it is never reused.
+/// A file that cannot be read is *not* a mismatch: keep it (the installed copy
+/// may be the only one) and let the caller fetch a fresh temp (IO-07).
 fn mermaid_js_matches(path: &Path, expected: &str) -> bool {
-    let ok =
-        crate::download::sha256_file(path).is_ok_and(|hash| hash.eq_ignore_ascii_case(expected));
-    if !ok {
-        let _ = fs::remove_file(path);
+    match crate::download::sha256_file(path) {
+        Ok(hash) => {
+            if hash.eq_ignore_ascii_case(expected) {
+                return true;
+            }
+            let _ = fs::remove_file(path);
+            false
+        }
+        Err(_) => false,
     }
-    ok
 }
 
 /// Install `dest` if it is missing or fails its pinned hash. The download runs
@@ -2406,6 +2414,57 @@ mod tests {
                 let p = r.render(id, src, theme).unwrap();
                 assert!(fs::metadata(&p).unwrap().len() > 1000, "{id} too small");
             }
+        }
+
+        /// IO-03: the scratch page is passed to Chromium as a `file://` URL, so
+        /// a `#`/`?` in the cache path must be escaped like the mermaid.js path.
+        #[test]
+        fn scratch_page_url_escapes_the_cache_path() {
+            let base = temp_dir("scratch-url");
+            let cache = base.join("a#b");
+            fs::create_dir_all(&cache).unwrap();
+            let argvfile = base.join("argv");
+            let bin = base.join("fake-chrome");
+            executable(
+                &bin,
+                &format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > {}\nexit 0\n",
+                    argvfile.display()
+                ),
+            );
+            let mut r = test_renderer(&cache);
+            r.chromium = Some(bin);
+            fs::write(&r.mermaid_js, b"// js").unwrap();
+            let _ = r.render("k", "graph TD; A-->B;", Theme::Light);
+            let argv = fs::read_to_string(&argvfile).unwrap();
+            let url = argv
+                .lines()
+                .find(|line| line.starts_with("file://"))
+                .expect("chromium was given a file URL");
+            assert!(
+                url.contains("%23") && !url.contains('#'),
+                "the scratch page URL must escape the cache path: {url}"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        /// IO-07: a file that cannot be hashed (open succeeds, read fails) must
+        /// not be deleted — the installed copy may be the only one.
+        #[test]
+        fn a_read_error_keeps_the_cached_mermaid_js() {
+            let base = temp_dir("js-read-error");
+            let target = base.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let dest = base.join("mermaid.min.js");
+            // Opening a directory succeeds and reading it fails, so the hash
+            // cannot be taken; that is not the same as a mismatch.
+            symlink(&target, &dest).unwrap();
+            assert!(!mermaid_js_matches(&dest, &"0".repeat(64)));
+            assert!(
+                fs::symlink_metadata(&dest).is_ok(),
+                "a read error must not delete the cached artifact"
+            );
+            let _ = fs::remove_dir_all(&base);
         }
     }
 }

@@ -6,6 +6,7 @@
 //! saved yet". Each call opens its own connection so concurrent `jr` instances
 //! cannot corrupt shared state.
 
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -19,6 +20,14 @@ pub enum StoreError {
     #[error("create {path}: {source}")]
     CreateDir {
         /// The directory that was needed.
+        path: PathBuf,
+        /// The filesystem error that stopped it.
+        source: std::io::Error,
+    },
+    /// A created directory or file could not be made owner-only.
+    #[error("chmod {path}: {source}")]
+    Permissions {
+        /// Path whose mode could not be tightened.
         path: PathBuf,
         /// The filesystem error that stopped it.
         source: std::io::Error,
@@ -105,13 +114,33 @@ fn db_path() -> Option<PathBuf> {
 
 /// Open (and create) the database, applying the schema on first use.
 fn open_at(path: &Path) -> Result<Connection, StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| StoreError::CreateDir {
             path: parent.to_path_buf(),
             source,
         })?;
+        // The directory names every document the user opened; keep it
+        // owner-only like the cache root, whatever the umask says (IO-02).
+        if std::fs::metadata(parent).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0) {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |source| StoreError::Permissions {
+                    path: parent.to_path_buf(),
+                    source,
+                },
+            )?;
+        }
     }
     let conn = Connection::open(path)?;
+    // SQLite creates the file `0644 & ~umask` and derives the -wal/-shm modes
+    // from it, so tighten the database before WAL is enabled (IO-02).
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
+        StoreError::Permissions {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.busy_timeout(Duration::from_millis(2000))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -176,11 +205,14 @@ fn load_state_at(conn: &Connection) -> rusqlite::Result<Option<State>> {
     let Some((zoom, theme)) = prefs else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare("SELECT path, scroll FROM positions ORDER BY updated_at DESC")?;
+    // Paths are BLOBs so a name that is not valid UTF-8 survives the round
+    // trip; `CAST` keeps rows written as TEXT by 0.7.5 readable (IO-04).
+    let mut stmt =
+        conn.prepare("SELECT CAST(path AS BLOB), scroll FROM positions ORDER BY updated_at DESC")?;
     let positions = stmt
         .query_map([], |row| {
             Ok((
-                PathBuf::from(row.get::<_, String>(0)?),
+                PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?)),
                 row.get::<_, f64>(1)? as f32,
             ))
         })?
@@ -199,20 +231,31 @@ fn save_state_at(conn: &Connection, state: &State) -> rusqlite::Result<()> {
          ON CONFLICT(id) DO UPDATE SET zoom = excluded.zoom, theme = excluded.theme",
         params![state.zoom as f64, state.theme.as_deref().unwrap_or("")],
     )?;
-    tx.execute("DELETE FROM positions", [])?;
     let now = now_secs();
     {
+        // Upsert instead of deleting the table: another jr instance's positions
+        // must survive this one's whole-state save (IO-06). The path is bound
+        // as a BLOB so a non-UTF-8 name round-trips (IO-04).
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO positions (path, scroll, updated_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO positions (path, scroll, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET scroll = excluded.scroll,
+                 updated_at = excluded.updated_at",
         )?;
         for (i, (path, scroll)) in state.positions.iter().take(32).enumerate() {
             stmt.execute(params![
-                path.to_string_lossy(),
+                path.as_os_str().as_bytes(),
                 *scroll as f64,
                 now - i as i64
             ])?;
         }
     }
+    // Bounded table without the delete-all: drop only what falls out of the
+    // newest 32 rows, whoever wrote them.
+    tx.execute(
+        "DELETE FROM positions WHERE path IN (
+             SELECT path FROM positions ORDER BY updated_at DESC LIMIT -1 OFFSET 32)",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -271,6 +314,9 @@ fn rebuild_cache_index_at(conn: &Connection, cache_root: &Path) -> rusqlite::Res
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return Ok(());
     };
+    // One transaction for the whole walk: one commit per row cost seconds on a
+    // warm cache, on the startup path (IO-05).
+    let tx = conn.unchecked_transaction()?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -287,22 +333,22 @@ fn rebuild_cache_index_at(conn: &Connection, cache_root: &Path) -> rusqlite::Res
                 let dir = version.path();
                 if dir.is_dir() {
                     let version = version.file_name().to_string_lossy().into_owned();
-                    record_artifact_at(conn, kind, &version, "", &dir)?;
+                    record_artifact_at(&tx, kind, &version, "", &dir)?;
                 }
             }
         } else if Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
         {
-            record_artifact_at(conn, CacheKind::Svg, "", "", &path)?;
+            record_artifact_at(&tx, CacheKind::Svg, "", "", &path)?;
         } else if let Some(version) = name
             .strip_prefix("mermaid-")
             .and_then(|n| n.strip_suffix(".min.js"))
         {
-            record_artifact_at(conn, CacheKind::MermaidJs, version, "", &path)?;
+            record_artifact_at(&tx, CacheKind::MermaidJs, version, "", &path)?;
         }
     }
-    Ok(())
+    tx.commit()
 }
 
 /// The saved state, or `None` when the database is missing or unreadable.
@@ -760,5 +806,132 @@ mod tests {
         std::fs::write(&svg, b"svg").unwrap();
         rebuild_cache_index(&root);
         assert_eq!(rows_for(&data_home_db(&dir.0), &svg), 1);
+    }
+
+    /// IO-02: the directory and database name every document the user opened,
+    /// so they must be owner-only whatever the umask says (a pre-existing 0755
+    /// directory is tightened too).
+    #[test]
+    fn state_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let app = dir.0.join("jiaoren");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = app.join("jiaoren.db");
+        let _conn = open_at(&db).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&app), 0o700, "the state directory must be owner-only");
+        assert_eq!(mode(&db), 0o600, "the state database must be owner-only");
+    }
+
+    /// IO-04: a path that is not valid UTF-8 must come back byte-for-byte, and a
+    /// row written as TEXT by 0.7.5 must still load.
+    #[test]
+    fn non_utf8_position_path_survives_a_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, conn) = temp_db();
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff.md"));
+        let state = State {
+            zoom: 1.0,
+            theme: None,
+            positions: vec![(path.clone(), 5.0)],
+        };
+        save_state_at(&conn, &state).unwrap();
+        let loaded = load_state_at(&conn).unwrap().unwrap();
+        assert_eq!(
+            crate::prefs::Prefs::from(loaded).resume_scroll(&path),
+            Some(5.0),
+            "the same path must resolve its saved offset"
+        );
+        conn.execute(
+            "INSERT INTO positions (path, scroll, updated_at) VALUES ('/tmp/legacy.md', 7.0, 0)",
+            [],
+        )
+        .unwrap();
+        let loaded = load_state_at(&conn).unwrap().unwrap();
+        assert_eq!(
+            crate::prefs::Prefs::from(loaded).resume_scroll(Path::new("/tmp/legacy.md")),
+            Some(7.0),
+            "a TEXT row from 0.7.5 must still load"
+        );
+    }
+
+    /// IO-05: one transaction for the whole rebuild. One commit per row cost
+    /// 367 ms for this many files before the fix.
+    #[test]
+    fn rebuild_uses_one_transaction() {
+        let (dir, conn) = temp_db();
+        let root = dir.0.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..130 {
+            std::fs::write(root.join(format!("{i:016x}-light-v.svg")), b"<svg/>").unwrap();
+        }
+        let start = std::time::Instant::now();
+        rebuild_cache_index_at(&conn, &root).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(artifact_count(&conn), 130);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "the rebuild must be one commit, took {elapsed:?}"
+        );
+    }
+
+    /// IO-06: two instances must keep each other's positions instead of the
+    /// later whole-state save deleting the earlier one.
+    #[test]
+    fn two_instances_keep_each_others_positions() {
+        let dir = temp_dir("two-instances");
+        let path = dir.0.join("jiaoren.db");
+        let first = open_at(&path).unwrap();
+        let second = open_at(&path).unwrap();
+        save_state_at(
+            &first,
+            &State {
+                zoom: 1.0,
+                theme: None,
+                positions: vec![(PathBuf::from("/docs/a.md"), 10.0)],
+            },
+        )
+        .unwrap();
+        save_state_at(
+            &second,
+            &State {
+                zoom: 1.0,
+                theme: None,
+                positions: vec![(PathBuf::from("/docs/b.md"), 20.0)],
+            },
+        )
+        .unwrap();
+        let loaded = load_state_at(&first).unwrap().unwrap();
+        assert_eq!(
+            crate::prefs::Prefs::from(loaded).resume_scroll(Path::new("/docs/a.md")),
+            Some(10.0),
+            "the first instance's position must survive the second save"
+        );
+    }
+
+    /// IO-08: a corrupt REAL must not reach the UI as an infinite offset.
+    #[test]
+    fn loaded_scroll_is_finite() {
+        let (_dir, conn) = temp_db();
+        conn.execute(
+            "INSERT INTO prefs (id, zoom, theme) VALUES (1, 1.0, '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO positions (path, scroll, updated_at) VALUES ('/a.md', 1e300, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO positions (path, scroll, updated_at) VALUES ('/b.md', 42.0, 0)",
+            [],
+        )
+        .unwrap();
+        let prefs = crate::prefs::Prefs::from(load_state_at(&conn).unwrap().unwrap());
+        assert_eq!(prefs.resume_scroll(Path::new("/a.md")), None);
+        assert_eq!(prefs.resume_scroll(Path::new("/b.md")), Some(42.0));
     }
 }
