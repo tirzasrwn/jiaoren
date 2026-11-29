@@ -2038,15 +2038,14 @@ fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> S
             continue;
         }
         if c == '!' && rest[1..].starts_with('[') {
-            if let Some((text, url, used)) = reference_or_inline(rest, refs, true) {
+            if let Some((text, used)) = reference_or_inline(rest, refs, true) {
                 out.push_str(&text);
                 i += used;
-                let _ = url;
                 continue;
             }
         }
         if c == '[' {
-            if let Some((text, _url, used)) = reference_or_inline(rest, refs, false) {
+            if let Some((text, used)) = reference_or_inline(rest, refs, false) {
                 out.push_str(&text);
                 i += used;
                 continue;
@@ -2085,7 +2084,7 @@ fn reference_or_inline(
     s: &str,
     refs: &std::collections::HashMap<String, String>,
     image: bool,
-) -> Option<(String, String, usize)> {
+) -> Option<(String, usize)> {
     let bang = usize::from(image);
     let rest = s.get(bang..)?;
     let label_end = rest.find(']')?;
@@ -2094,7 +2093,7 @@ fn reference_or_inline(
     if let Some(inner) = after.strip_prefix('(') {
         let (_, end) = link_inner(inner)?;
         let used = bang + label_end + 1 + 1 + end;
-        return Some((s[..used].to_string(), String::new(), used));
+        return Some((s[..used].to_string(), used));
     }
     let (id, used_after) = if let Some(rest2) = after.strip_prefix('[') {
         let end = rest2.find(']')?;
@@ -2107,13 +2106,13 @@ fn reference_or_inline(
     } else {
         (label.to_string(), 0)
     };
-    let url = refs.get(&normalize_ref(&id))?.clone();
+    let url = refs.get(&normalize_ref(&id))?;
     let text = if image {
         format!("![{label}]({url})")
     } else {
         format!("[{label}]({url})")
     };
-    Some((text, url, bang + label_end + 1 + used_after))
+    Some((text, bang + label_end + 1 + used_after))
 }
 
 /// A bare `http(s)://`, `www.` or email at the start of `s`: length and target.
