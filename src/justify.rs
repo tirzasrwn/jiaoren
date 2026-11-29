@@ -690,6 +690,9 @@ struct Frag<'a> {
     color: Color32,
     format: TextFormat,
     text: Cow<'a, str>,
+    /// Char length of `text`, counted once when the fragment is built: the paint
+    /// and hit-test passes ask for it per row, per match, per frame.
+    chars: usize,
     /// Char offset of `text` in the block's recorded search text.
     offset: usize,
     galley: Arc<Galley>,
@@ -763,6 +766,12 @@ pub(crate) fn strip_html(s: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// Byte offset of char `n` in `s` (`s.len()` when `n` is past the end). Lets the
+/// paint path measure `&s[a..b]` slices instead of collecting a String.
+fn byte_at(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
 }
 
 /// Byte length of a tag-like `<...>` at the start of `s`, if any.
@@ -1064,6 +1073,7 @@ fn push_frag<'a>(
         strikethrough,
         ..Default::default()
     };
+    let chars = text.chars().count();
     let galley = layout(ui, text, &format);
     let width = galley.size().x;
     if !*open {
@@ -1085,6 +1095,7 @@ fn push_frag<'a>(
         color,
         format,
         text: Cow::Borrowed(text),
+        chars,
         offset,
         galley,
         width,
@@ -1501,21 +1512,18 @@ fn paint_at(
             let mut hi = f32::NEG_INFINITY;
             for (frag, frag_x) in &placements {
                 let frag_start = frag.offset;
-                let frag_end = frag_start + frag.text.chars().count();
+                let frag_end = frag_start + frag.chars;
                 let start = sel_start.max(frag_start);
                 let end = sel_end.min(frag_end);
                 if start >= end {
                     continue;
                 }
-                let prefix: String = frag.text.chars().take(start - frag_start).collect();
-                let piece: String = frag
-                    .text
-                    .chars()
-                    .skip(start - frag_start)
-                    .take(end - start)
-                    .collect();
-                let prefix_w = layout(ui, &prefix, &frag.format).size().x;
-                let piece_w = layout(ui, &piece, &frag.format).size().x;
+                let prefix_end = byte_at(&frag.text, start - frag_start);
+                let piece_end = byte_at(&frag.text, end - frag_start);
+                let prefix_w = layout(ui, &frag.text[..prefix_end], &frag.format).size().x;
+                let piece_w = layout(ui, &frag.text[prefix_end..piece_end], &frag.format)
+                    .size()
+                    .x;
                 lo = lo.min(frag_x + prefix_w);
                 hi = hi.max(frag_x + prefix_w + piece_w);
             }
@@ -1558,7 +1566,7 @@ fn paint_at(
                     for (frag, frag_x) in &placements {
                         let pos = Pos2::new(*frag_x, y);
                         paint_frag(ui, &painter, pos, frag);
-                        let len = frag.text.chars().count();
+                        let len = frag.chars;
                         if len > 0 {
                             chars.push(CharSpan {
                                 start: frag.offset,
@@ -1650,16 +1658,18 @@ fn split_overwide<'a>(ui: &egui::Ui, words: Vec<Word<'a>>, column: f32) -> Vec<W
         let first = out.len();
         let mut part_offset = 0usize;
         for part in parts {
+            let chars = part.chars().count();
             let galley = layout(ui, &part, &frag.format);
             let width = galley.size().x;
             let offset = frag.offset + part_offset;
-            part_offset += part.chars().count();
+            part_offset += chars;
             out.push(Word {
                 frags: vec![Frag {
                     kind: frag.kind.clone(),
                     color: frag.color,
                     format: frag.format.clone(),
                     text: Cow::Owned(part),
+                    chars,
                     offset,
                     galley,
                     width,
@@ -1689,7 +1699,7 @@ fn range_span(
     let mut last_matched_end: Option<usize> = None;
     for (frag, x) in placements {
         let frag_start = frag.offset;
-        let frag_end = frag_start + frag.text.chars().count();
+        let frag_end = frag_start + frag.chars;
         if frag_end <= start {
             prev_end = Some(*x + frag.width);
             continue;
@@ -1708,15 +1718,13 @@ fn range_span(
         if local_start >= local_end {
             continue;
         }
-        let prefix: String = frag.text.chars().take(local_start - frag_start).collect();
-        let piece: String = frag
-            .text
-            .chars()
-            .skip(local_start - frag_start)
-            .take(local_end - local_start)
-            .collect();
-        let x0 = *x + layout(ui, &prefix, &frag.format).size().x;
-        let x1 = x0 + layout(ui, &piece, &frag.format).size().x;
+        let prefix_end = byte_at(&frag.text, local_start - frag_start);
+        let piece_end = byte_at(&frag.text, local_end - frag_start);
+        let x0 = *x + layout(ui, &frag.text[..prefix_end], &frag.format).size().x;
+        let x1 = x0
+            + layout(ui, &frag.text[prefix_end..piece_end], &frag.format)
+                .size()
+                .x;
         let lo0 = if start < frag_start {
             prev_end.unwrap_or(x0)
         } else {
@@ -1748,7 +1756,7 @@ fn link_spans(placements: &[(&Frag<'_>, f32)]) -> Vec<(f32, f32, Color32)> {
         };
         let url: &str = url;
         let start = frag.offset;
-        let end = start + frag.text.chars().count();
+        let end = start + frag.chars;
         let extend = open
             .as_ref()
             .is_some_and(|(u, _, _, last, _)| *u == url && start <= last + 1);
