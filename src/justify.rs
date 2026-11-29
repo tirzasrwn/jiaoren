@@ -331,7 +331,15 @@ fn decode_numeric_entity(s: &str) -> Option<(char, usize)> {
         Some(hex) => (16, hex),
         None => (10, rest),
     };
-    let body = &digits[..digits.find(';')?];
+    // A valid code point needs at most 8 digits; the cap only bounds the scan
+    // so a run of `&#` with no `;` cannot rescan the tail per opener (audit
+    // P-04). 32 keeps long out-of-range references decoding to U+FFFD.
+    const MAX_DIGITS: usize = 32;
+    let end = digits
+        .bytes()
+        .take(MAX_DIGITS + 1)
+        .position(|b| b == b';')?;
+    let body = &digits[..end];
     if body.is_empty() || !body.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
@@ -753,9 +761,15 @@ pub(crate) fn strip_html(s: &str) -> String {
     }
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = s.find('>');
     while i < s.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = s[i..].find('>').map(|k| i + k);
+        }
         let rest = &s[i..];
-        if let Some(len) = html_tag_len(rest) {
+        if let Some(len) = html_tag_len(rest, next_gt.map(|g| g - i)) {
             i += len;
             continue;
         }
@@ -774,14 +788,16 @@ fn byte_at(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
 }
 
-/// Byte length of a tag-like `<...>` at the start of `s`, if any.
-fn html_tag_len(s: &str) -> Option<usize> {
+/// Byte length of a tag-like `<...>` at the start of `s`, if any. `next_gt` is
+/// the first `>` at or after it as an index into `s`; the caller caches it so a
+/// run of `<a` with no `>` stays linear (audit P-04).
+fn html_tag_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
     let rest = s.strip_prefix('<')?;
     let first = rest.chars().next()?;
     if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
         return None;
     }
-    rest.find('>').map(|end| end + 2)
+    next_gt.map(|g| g + 1)
 }
 
 /// Layout every word fragment with the real egui font metrics. Words are split
@@ -1930,6 +1946,28 @@ mod tests {
         }
     }
 
+    mod strip_html {
+        use super::super::strip_html;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn html_tag_run_is_not_rescanned() {
+            assert_eq!(strip_html("a <b>c</b>"), "a c");
+            // No `>` at all: every `<a` used to scan the whole tail.
+            let src = format!("x{}", "<a".repeat(500_000));
+            let started = Instant::now();
+            let out = strip_html(&src);
+            let elapsed = started.elapsed();
+            assert_eq!(out, src);
+            // Generous ceiling: the cached scan is linear, the rescanning one
+            // took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "strip_html rescanned the tail per `<`: {elapsed:?}"
+            );
+        }
+    }
+
     mod links {
         use super::super::link_is_safe;
 
@@ -2079,6 +2117,25 @@ mod tests {
                 "\"q\" 's' 't'"
             );
             assert_eq!(joined("&bogus; &amp"), "&bogus; &amp");
+        }
+
+        #[test]
+        fn unterminated_numeric_entity_run_is_linear() {
+            use std::time::{Duration, Instant};
+
+            // No `;` anywhere: every `&#` used to scan the whole tail.
+            let src = "&#".repeat(500_000);
+            let started = Instant::now();
+            let runs = parse_inline(&src);
+            let elapsed = started.elapsed();
+            let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(joined, src);
+            // Generous ceiling: the bounded scan is microseconds, the
+            // rescanning one took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "decode_entity rescanned the tail per `&#`: {elapsed:?}"
+            );
         }
 
         #[test]

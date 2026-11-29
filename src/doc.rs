@@ -341,9 +341,15 @@ fn strip_slug_html(s: &str) -> String {
     }
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = s.find('>');
     while i < s.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = s[i..].find('>').map(|k| i + k);
+        }
         let rest = &s[i..];
-        if let Some(len) = slug_tag_len(rest) {
+        if let Some(len) = slug_tag_len(rest, next_gt.map(|g| g - i)) {
             i += len;
             continue;
         }
@@ -357,21 +363,23 @@ fn strip_slug_html(s: &str) -> String {
 }
 
 /// Byte length of a tag-shaped `<…>` at the start of `s`: `<`, then an ASCII
-/// letter, `/`, `!` or `?`, then the next `>`. `None` for prose comparisons such
-/// as `a < b`, which are text even when a `>` follows later in the paragraph.
-fn tag_shape_len(s: &str) -> Option<usize> {
+/// letter, `/`, `!` or `?`, then the next `>`. `next_gt` is that `>` as an index
+/// into `s`; the caller caches it so the scan stays linear. `None` for prose
+/// comparisons such as `a < b`, which are text even when a `>` follows later in
+/// the paragraph.
+fn tag_shape_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
     let rest = s.strip_prefix('<')?;
     let first = rest.chars().next()?;
     if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
         return None;
     }
-    Some(rest.find('>')? + 2)
+    Some(next_gt? + 1)
 }
 
 /// Byte length of a real tag-like `<...>` at the start of `s`. Autolinks are
 /// rejected: their inner text carries `://` or starts with a URL scheme.
-fn slug_tag_len(s: &str) -> Option<usize> {
-    let len = tag_shape_len(s)?;
+fn slug_tag_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
+    let len = tag_shape_len(s, next_gt)?;
     if looks_like_autolink(&s[1..len - 1]) {
         return None;
     }
@@ -605,6 +613,11 @@ fn strip_html_comments(s: &str) -> String {
                 i += "<!--".len() + end + "-->".len();
                 continue;
             }
+            // No closer anywhere after this opener: no later `<!--` can be
+            // closed either, so keep the rest literal instead of rescanning the
+            // tail once per opener (audit P-03).
+            out.push_str(rest);
+            break;
         }
         let Some(c) = rest.chars().next() else {
             break;
@@ -2151,7 +2164,13 @@ fn literal_prose_line(line: &str) -> String {
 fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> String {
     let mut out = String::with_capacity(md.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = md.find('>');
     while i < md.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = md[i..].find('>').map(|k| i + k);
+        }
         let rest = &md[i..];
         let Some(c) = rest.chars().next() else {
             break;
@@ -2184,7 +2203,7 @@ fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> S
             // Inline HTML and autolinks: copy the tag verbatim so a URL inside
             // an attribute is not rewritten into Markdown. Only a tag-shaped
             // `<…>` counts; prose like `a < b` keeps its autolinks.
-            if let Some(len) = tag_shape_len(rest) {
+            if let Some(len) = tag_shape_len(rest, next_gt.map(|g| g - i)) {
                 out.push_str(&rest[..len]);
                 i += len;
                 continue;
@@ -2651,7 +2670,8 @@ mod tests {
     }
 
     mod text_hygiene {
-        use super::super::{clean_text, prepare};
+        use super::super::{clean_text, prepare, strip_html_comments};
+        use std::time::{Duration, Instant};
 
         #[test]
         fn controls_are_stripped_and_separators_become_spaces() {
@@ -2660,6 +2680,24 @@ mod tests {
             let p = prepare("a\u{0}b\n\n\u{2028}x\n", std::path::Path::new("/tmp"));
             assert!(!p.markdown.contains('\u{0}'));
             assert!(!p.markdown.contains('\u{2028}'));
+        }
+
+        #[test]
+        fn unterminated_comment_is_not_rescanned() {
+            // The text stays literal; the scan must stop at the first opener
+            // that has no `-->` instead of rescanning the tail per opener.
+            assert_eq!(strip_html_comments("a<!--b<!--c"), "a<!--b<!--c");
+            let src = format!("x{}", "<!--".repeat(25_000));
+            let started = Instant::now();
+            let out = strip_html_comments(&src);
+            let elapsed = started.elapsed();
+            assert_eq!(out, src);
+            // Generous ceiling: the fixed scan is microseconds, the rescanning
+            // one took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "an unterminated comment run was rescanned: {elapsed:?}"
+            );
         }
 
         #[test]
@@ -4348,6 +4386,34 @@ mod tests {
             assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
             let p = prepare("<test@example.com>\n", Path::new("/d"));
             assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+        }
+
+        #[test]
+        fn unclosed_angle_run_is_not_rescanned() {
+            use std::time::{Duration, Instant};
+
+            let refs = std::collections::HashMap::new();
+            assert_eq!(expand_links("x<a<a> y", &refs), "x<a<a> y");
+            // No `>` at all: every `<a` used to scan the whole tail.
+            let src = format!("x{}", "<a".repeat(500_000));
+            let started = Instant::now();
+            let out = expand_links(&src, &refs);
+            let links_elapsed = started.elapsed();
+            assert_eq!(out.len(), src.len());
+            let started = Instant::now();
+            let slugged = slug(&src);
+            let slug_elapsed = started.elapsed();
+            assert!(!slugged.is_empty());
+            // Generous ceiling: the cached scan is linear, the rescanning one
+            // took seconds for this size on the audit machine.
+            assert!(
+                links_elapsed < Duration::from_secs(2),
+                "expand_links rescanned the tail per `<`: {links_elapsed:?}"
+            );
+            assert!(
+                slug_elapsed < Duration::from_secs(2),
+                "slug rescanned the tail per `<`: {slug_elapsed:?}"
+            );
         }
     }
 
