@@ -2,6 +2,7 @@
 //! epaint has no justification, so each word is laid out on its own and the
 //! leftover column width is divided between the gaps of every line but the last.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -684,19 +685,19 @@ pub fn split_token(word: &str, max_width: f32, measure: &dyn Fn(&str) -> f32) ->
     parts
 }
 
-struct Frag {
+struct Frag<'a> {
     kind: RunKind,
     color: Color32,
     format: TextFormat,
-    text: String,
+    text: Cow<'a, str>,
     /// Char offset of `text` in the block's recorded search text.
     offset: usize,
     galley: Arc<Galley>,
     width: f32,
 }
 
-struct Word {
-    frags: Vec<Frag>,
+struct Word<'a> {
+    frags: Vec<Frag<'a>>,
     width: f32,
     /// No gap before this word: it is a continuation piece of the previous one.
     glued: bool,
@@ -778,7 +779,11 @@ fn html_tag_len(s: &str) -> Option<usize> {
 /// on whitespace; a code span stays one atomic word. `face` overrides the body
 /// font (headings scale it); the strong colour follows the body colour so a
 /// heading's bold runs stay one ink.
-fn build_words(ui: &egui::Ui, runs: &[Run], face: Option<&(FontId, Color32)>) -> Vec<Word> {
+fn build_words<'a>(
+    ui: &egui::Ui,
+    runs: &'a [Run],
+    face: Option<&(FontId, Color32)>,
+) -> Vec<Word<'a>> {
     let body = face.map_or_else(
         || {
             ui.style()
@@ -811,7 +816,7 @@ fn build_words(ui: &egui::Ui, runs: &[Run], face: Option<&(FontId, Color32)>) ->
     let strong = face.map_or_else(|| ui.visuals().strong_text_color(), |(_, color)| *color);
     let link_color = ui.visuals().hyperlink_color;
 
-    let mut words: Vec<Word> = Vec::new();
+    let mut words: Vec<Word<'a>> = Vec::new();
     let mut open = false; // a word is being filled
     for frag in fragment_plan(runs) {
         if frag.brk {
@@ -847,11 +852,11 @@ fn build_words(ui: &egui::Ui, runs: &[Run], face: Option<&(FontId, Color32)>) ->
 }
 
 /// A painted fragment and its char offset in the block's recorded search text.
-struct PlanFragment {
+struct PlanFragment<'a> {
     /// Index into the run list.
     run: usize,
-    /// The fragment's visible text.
-    text: String,
+    /// The fragment's visible text: a slice of the run it came from.
+    text: &'a str,
     /// Char offset of `text` in `search_text(runs)`.
     offset: usize,
     /// The fragment starts a new word (whitespace precedes it).
@@ -883,8 +888,8 @@ impl RecordedCursor {
         start
     }
 
-    /// Append one non-whitespace char and return its offset.
-    fn push(&mut self, _ch: char) -> usize {
+    /// Account for one non-whitespace char and return its offset.
+    fn advance(&mut self) -> usize {
         let at = self.len;
         self.len += 1;
         self.ends_space = false;
@@ -902,7 +907,7 @@ impl RecordedCursor {
 }
 
 /// Split the runs into painted fragments with offsets in the recorded text.
-fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment> {
+fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment<'_>> {
     let mut plan = Vec::new();
     let mut cursor = RecordedCursor::default();
     let mut open = false;
@@ -911,7 +916,7 @@ fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment> {
             cursor.space();
             plan.push(PlanFragment {
                 run: run_index,
-                text: String::new(),
+                text: "",
                 offset: cursor.len,
                 gap_before: true,
                 brk: true,
@@ -927,7 +932,7 @@ fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment> {
             let offset = cursor.code(&run.text);
             plan.push(PlanFragment {
                 run: run_index,
-                text: run.text.clone(),
+                text: &run.text,
                 offset,
                 gap_before: !open,
                 brk: false,
@@ -935,35 +940,35 @@ fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment> {
             open = true;
             continue;
         }
-        let mut buf = String::new();
-        let mut buf_start = 0usize;
-        for ch in run.text.chars() {
+        // Walk the run by byte offset and hand out `&str` slices: the words are
+        // borrowed from the run, never copied.
+        let mut word_start: Option<usize> = None;
+        let mut word_offset = 0usize;
+        for (off, ch) in run.text.char_indices() {
             if ch.is_whitespace() {
-                if !buf.is_empty() {
+                if let Some(start) = word_start.take() {
                     plan.push(PlanFragment {
                         run: run_index,
-                        text: std::mem::take(&mut buf),
-                        offset: buf_start,
+                        text: &run.text[start..off],
+                        offset: word_offset,
                         gap_before: !open,
                         brk: false,
                     });
                 }
                 cursor.space();
                 open = false;
+            } else if word_start.is_none() {
+                word_start = Some(off);
+                word_offset = cursor.advance();
             } else {
-                if buf.is_empty() {
-                    buf_start = cursor.push(ch);
-                } else {
-                    cursor.push(ch);
-                }
-                buf.push(ch);
+                cursor.advance();
             }
         }
-        if !buf.is_empty() {
+        if let Some(start) = word_start {
             plan.push(PlanFragment {
                 run: run_index,
-                text: buf,
-                offset: buf_start,
+                text: &run.text[start..],
+                offset: word_offset,
                 gap_before: !open,
                 brk: false,
             });
@@ -981,8 +986,8 @@ fn word_plan(runs: &[Run]) -> Vec<(bool, Vec<String>)> {
     let mut words: Vec<(bool, Vec<String>)> = Vec::new();
     for fragment in fragment_plan(runs) {
         match words.last_mut() {
-            Some((_, texts)) if !fragment.gap_before => texts.push(fragment.text),
-            _ => words.push((fragment.gap_before, vec![fragment.text])),
+            Some((_, texts)) if !fragment.gap_before => texts.push(fragment.text.to_string()),
+            _ => words.push((fragment.gap_before, vec![fragment.text.to_string()])),
         }
     }
     words
@@ -994,11 +999,11 @@ fn word_plan(runs: &[Run]) -> Vec<(bool, Vec<String>)> {
     clippy::too_many_arguments,
     reason = "one fragment needs font, colours, text and run context"
 )]
-fn push_frag(
+fn push_frag<'a>(
     ui: &egui::Ui,
-    words: &mut Vec<Word>,
+    words: &mut Vec<Word<'a>>,
     open: &mut bool,
-    text: String,
+    text: &'a str,
     offset: usize,
     run: &Run,
     body: &FontId,
@@ -1059,7 +1064,7 @@ fn push_frag(
         strikethrough,
         ..Default::default()
     };
-    let galley = layout(ui, &text, &format);
+    let galley = layout(ui, text, &format);
     let width = galley.size().x;
     if !*open {
         words.push(Word {
@@ -1079,7 +1084,7 @@ fn push_frag(
         kind: run.kind.clone(),
         color,
         format,
-        text,
+        text: Cow::Borrowed(text),
         offset,
         galley,
         width,
@@ -1476,7 +1481,7 @@ fn paint_at(
 
         let mut x = left;
         let y = top + row as f32 * row_h;
-        let mut placements: Vec<(&Frag, f32)> = Vec::new();
+        let mut placements: Vec<(&Frag<'_>, f32)> = Vec::new();
         for (k, &wi) in line.iter().enumerate() {
             if k > 0 {
                 let gap = gaps[wi];
@@ -1628,7 +1633,7 @@ fn justified_grow(
 /// Turn any single-fragment word that is wider than the column into glued
 /// pieces, so long paths and URLs wrap instead of overflowing. Words made of
 /// several fragments (adjacent styled runs) are left alone.
-fn split_overwide(ui: &egui::Ui, words: Vec<Word>, column: f32) -> Vec<Word> {
+fn split_overwide<'a>(ui: &egui::Ui, words: Vec<Word<'a>>, column: f32) -> Vec<Word<'a>> {
     let mut out = Vec::with_capacity(words.len());
     for word in words {
         if word.width <= column || word.frags.len() != 1 {
@@ -1654,7 +1659,7 @@ fn split_overwide(ui: &egui::Ui, words: Vec<Word>, column: f32) -> Vec<Word> {
                     kind: frag.kind.clone(),
                     color: frag.color,
                     format: frag.format.clone(),
-                    text: part,
+                    text: Cow::Owned(part),
                     offset,
                     galley,
                     width,
@@ -1674,7 +1679,7 @@ fn split_overwide(ui: &egui::Ui, words: Vec<Word>, column: f32) -> Vec<Word> {
 /// match starts/ends in inter-word space.
 fn range_span(
     ui: &egui::Ui,
-    placements: &[(&Frag, f32)],
+    placements: &[(&Frag<'_>, f32)],
     start: usize,
     end: usize,
 ) -> Option<(f32, f32)> {
@@ -1731,7 +1736,7 @@ fn range_span(
 /// Merged underline spans for links on one line: one `(lo, hi, color)` per
 /// link label, covering inter-word spaces. A new span starts on a different
 /// URL or a non-link fragment.
-fn link_spans(placements: &[(&Frag, f32)]) -> Vec<(f32, f32, Color32)> {
+fn link_spans(placements: &[(&Frag<'_>, f32)]) -> Vec<(f32, f32, Color32)> {
     let mut out = Vec::new();
     let mut open: Option<(&str, f32, f32, usize, Color32)> = None;
     for (frag, x) in placements {
@@ -1765,7 +1770,7 @@ fn link_spans(placements: &[(&Frag, f32)]) -> Vec<(f32, f32, Color32)> {
     out
 }
 
-fn paint_code_background(ui: &egui::Ui, painter: &egui::Painter, pos: Pos2, frag: &Frag) {
+fn paint_code_background(ui: &egui::Ui, painter: &egui::Painter, pos: Pos2, frag: &Frag<'_>) {
     let size = frag.galley.size();
     let bg = Rect::from_min_size(pos, size).expand2(egui::vec2(1.0, 0.0));
     painter.rect_filled(bg, 0.0, ui.visuals().code_bg_color);
@@ -1818,7 +1823,7 @@ fn click_link(ctx: &egui::Context, url: &str) -> bool {
     true
 }
 
-fn paint_frag(ui: &egui::Ui, painter: &egui::Painter, pos: Pos2, frag: &Frag) {
+fn paint_frag(ui: &egui::Ui, painter: &egui::Painter, pos: Pos2, frag: &Frag<'_>) {
     let size = frag.galley.size();
     painter.galley(pos, frag.galley.clone(), frag.color);
 
