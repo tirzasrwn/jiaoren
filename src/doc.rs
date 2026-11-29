@@ -359,19 +359,26 @@ fn strip_slug_html(s: &str) -> String {
     out
 }
 
-/// Byte length of a real tag-like `<...>` at the start of `s`. Autolinks are
-/// rejected: their inner text carries `://` or starts with a URL scheme.
-fn slug_tag_len(s: &str) -> Option<usize> {
+/// Byte length of a tag-shaped `<…>` at the start of `s`: `<`, then an ASCII
+/// letter, `/`, `!` or `?`, then the next `>`. `None` for prose comparisons such
+/// as `a < b`, which are text even when a `>` follows later in the paragraph.
+fn tag_shape_len(s: &str) -> Option<usize> {
     let rest = s.strip_prefix('<')?;
     let first = rest.chars().next()?;
     if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
         return None;
     }
-    let end = rest.find('>')?;
-    if looks_like_autolink(&rest[..end]) {
+    Some(rest.find('>')? + 2)
+}
+
+/// Byte length of a real tag-like `<...>` at the start of `s`. Autolinks are
+/// rejected: their inner text carries `://` or starts with a URL scheme.
+fn slug_tag_len(s: &str) -> Option<usize> {
+    let len = tag_shape_len(s)?;
+    if looks_like_autolink(&s[1..len - 1]) {
         return None;
     }
-    Some(end + 2)
+    Some(len)
 }
 
 fn looks_like_autolink(inner: &str) -> bool {
@@ -2079,10 +2086,11 @@ fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> S
         }
         if c == '<' {
             // Inline HTML and autolinks: copy the tag verbatim so a URL inside
-            // an attribute is not rewritten into Markdown.
-            if let Some(end) = rest.find('>') {
-                out.push_str(&rest[..=end]);
-                i += end + 1;
+            // an attribute is not rewritten into Markdown. Only a tag-shaped
+            // `<…>` counts; prose like `a < b` keeps its autolinks.
+            if let Some(len) = tag_shape_len(rest) {
+                out.push_str(&rest[..len]);
+                i += len;
                 continue;
             }
         }
@@ -4090,6 +4098,28 @@ mod tests {
             let out = p.paragraphs.values().next().unwrap();
             assert!(out.contains("``[r] https://x.test``"), "{out}");
             assert!(out.contains("[r](https://example.com)"), "{out}");
+        }
+
+        #[test]
+        fn angle_bracket_prose_does_not_hide_later_autolinks() {
+            // `a < b` is prose, not a tag: the URL inside the span must link.
+            let p = prepare(
+                "values < 10 and see https://x.test > here\n",
+                Path::new("/d"),
+            );
+            let out = p.paragraphs.values().next().unwrap();
+            assert!(out.contains("[https://x.test](https://x.test)"), "{out}");
+        }
+
+        #[test]
+        fn inline_html_attribute_urls_stay_verbatim() {
+            let md = "before <a href=\"https://x.test\">x</a> after\n";
+            let out = prepare(md, Path::new("/d"))
+                .paragraphs
+                .into_values()
+                .next()
+                .unwrap();
+            assert!(out.contains("<a href=\"https://x.test\">"), "{out}");
         }
     }
 
