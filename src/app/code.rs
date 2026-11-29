@@ -3,6 +3,7 @@
 //! right-aligned line-number gutter. Continuation rows keep an empty gutter.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::searchui::SearchUi;
 use super::widgets;
@@ -145,7 +146,7 @@ impl CodeUi {
         // The block text is shared per placeholder id: the full source is
         // copied once, not on every frame.
         let text = search.cached_text(id, || spec.text.clone());
-        let block = search.record(ui, text);
+        let block = search.record(ui, Rc::clone(&text));
         let (ranges, current) = search.highlights(block);
         let selection = search.selection_range(block);
         // A drag selection (or an active one) owns the visual: the hover row
@@ -159,55 +160,19 @@ impl CodeUi {
             ppp_key(ui),
         );
         if !self.layouts.contains_key(&key) {
-            let row_h = ui.fonts_mut(|f| f.row_height(&mono));
-            let pad = row_h * 0.5;
-            let top_pad = code_top_pad(row_h, self.zoom);
-            let cell = line_width(ui, "M", &mono);
-            let spans = code_line_spans(&spec.text);
-            let line_count = spans.len();
-            // The number column plus one cell of gap; the text starts after it.
-            let gutter = gutter_width(line_count, cell);
-            // Leave the right padding inside the column so glyphs never spill
-            // past the block's background.
-            let content = content_width(self.column, gutter, pad, cell);
-            let rows = layout_rows(&spec.text, content, &|s| line_width(ui, s, &mono));
-            let width = self.column.max(gutter + cell);
-            let content_height = rows.len().max(1) as f32 * row_h + top_pad + pad;
-            self.layouts.insert(
-                key.clone(),
-                CodeLayout {
-                    rows,
-                    spans,
-                    line_starts: line_byte_starts(&spec.text),
-                    cell,
-                    gutter,
-                    width,
-                    content_height,
-                    row_h,
-                    pad,
-                    top_pad,
-                },
-            );
+            self.layout(&key, &text, &mono, ui);
         }
         let Some(layout) = self.layouts.get(&key) else {
             return;
         };
-        let rows = &layout.rows;
-        let spans = &layout.spans;
-        let row_h = layout.row_h;
-        let pad = layout.pad;
-        let top_pad = layout.top_pad;
-        let cell = layout.cell;
-        let gutter = layout.gutter;
-        let width = layout.width;
-        let content_height = layout.content_height;
-        let other_fill = crate::justify::highlight_color(ui, false);
-        let current_fill = crate::justify::highlight_color(ui, true);
-        let selection_fill = crate::justify::selection_color(ui);
-        let gap = crate::justify::block_gap(ui);
-        // Reserve the inter-block gap inside the allocation; the background and
-        // the block's recorded height stay on the content area.
-        let (_, rect) = ui.allocate_space(egui::vec2(width, content_height + gap));
+        let (rect, content_height) = {
+            let gap = crate::justify::block_gap(ui);
+            // Reserve the inter-block gap inside the allocation; the background
+            // and the block's recorded height stay on the content area.
+            let (_, rect) =
+                ui.allocate_space(egui::vec2(layout.width, layout.content_height + gap));
+            (rect, layout.content_height)
+        };
         search.set_height(block, content_height);
         search.set_rect(block, rect);
         // Off-screen blocks keep their height but paint nothing; a 9,000-line
@@ -219,81 +184,157 @@ impl CodeUi {
         // Per-line work only for blocks that actually paint, and only when a
         // search or selection can produce a mark at all. The line spans come
         // from the cached layout, so no per-frame pass over the whole block.
-        let line_marks = if ranges.is_empty() {
-            Vec::new()
-        } else {
-            line_highlights_in(spans, &ranges, current)
+        let marks = LineMarks {
+            hits: if ranges.is_empty() {
+                Vec::new()
+            } else {
+                line_highlights_in(&layout.spans, &ranges, current)
+            },
+            selection: match selection {
+                Some(range) => line_highlights_in(&layout.spans, &[range], None),
+                None => Vec::new(),
+            },
         };
-        let sel_marks = match selection {
-            Some(range) => line_highlights_in(spans, &[range], None),
-            None => Vec::new(),
-        };
+        Self::paint_background(ui, layout, rect, selecting);
+        let chars = Self::paint_rows(ui, layout, &text, rect, &mono, &marks);
+        search.set_char_map(block, chars);
+        let pad = layout.pad;
+        self.copy_icon(ui, id, occurrence, rect, pad, &text, search);
+    }
+
+    /// Build (and cache) the wrapped rows and box metrics for `text`.
+    fn layout(&mut self, key: &CodeLayoutKey, text: &str, mono: &egui::FontId, ui: &egui::Ui) {
+        let row_h = ui.fonts_mut(|f| f.row_height(mono));
+        let pad = row_h * 0.5;
+        let top_pad = code_top_pad(row_h, self.zoom);
+        let cell = line_width(ui, "M", mono);
+        let spans = code_line_spans(text);
+        let line_count = spans.len();
+        // The number column plus one cell of gap; the text starts after it.
+        let gutter = gutter_width(line_count, cell);
+        // Leave the right padding inside the column so glyphs never spill past
+        // the block's background.
+        let content = content_width(self.column, gutter, pad, cell);
+        let rows = layout_rows(text, content, &|s| line_width(ui, s, mono));
+        let width = self.column.max(gutter + cell);
+        let content_height = rows.len().max(1) as f32 * row_h + top_pad + pad;
+        self.layouts.insert(
+            key.clone(),
+            CodeLayout {
+                rows,
+                spans,
+                line_starts: line_byte_starts(text),
+                cell,
+                gutter,
+                width,
+                content_height,
+                row_h,
+                pad,
+                top_pad,
+            },
+        );
+    }
+
+    /// The block background and the hovered source line's fill.
+    fn paint_background(ui: &egui::Ui, layout: &CodeLayout, rect: egui::Rect, selecting: bool) {
         let painter = ui.painter().clone();
-        let content = egui::Rect::from_min_size(rect.min, egui::vec2(width, content_height));
+        let content =
+            egui::Rect::from_min_size(rect.min, egui::vec2(layout.width, layout.content_height));
         painter.rect_filled(content, 0.0, ui.visuals().code_bg_color);
         // Like a table row: only the visual code line under the pointer gets the
         // theme's hover fill, painted above the block background and below the
         // glyphs/selection.
-        if let Some(pos) = ui.ctx().pointer_hover_pos() {
-            if !selecting && content.contains(pos) {
-                let rel = (pos.y - (rect.top() + top_pad)).max(0.0);
-                let hovered_row = (rel / row_h).floor() as usize;
-                if let Some(row) = rows.get(hovered_row) {
-                    // A wrapped source line owns several visual rows; the hover
-                    // covers every row that belongs to the same source line.
-                    let first = rows.iter().position(|r| r.line == row.line).unwrap_or(0);
-                    let last = rows
-                        .iter()
-                        .rposition(|r| r.line == row.line)
-                        .unwrap_or(first);
-                    let row_rect = egui::Rect::from_min_size(
-                        egui::Pos2::new(
-                            content.left(),
-                            rect.top() + top_pad + first as f32 * row_h,
-                        ),
-                        egui::vec2(content.width(), (last + 1 - first) as f32 * row_h),
-                    );
-                    painter.rect_filled(row_rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                }
-            }
+        let Some(pos) = ui.ctx().pointer_hover_pos() else {
+            return;
+        };
+        if selecting || !content.contains(pos) {
+            return;
         }
+        let rel = (pos.y - (rect.top() + layout.top_pad)).max(0.0);
+        let hovered_row = (rel / layout.row_h).floor() as usize;
+        let Some(row) = layout.rows.get(hovered_row) else {
+            return;
+        };
+        // A wrapped source line owns several visual rows; the hover covers every
+        // row that belongs to the same source line.
+        let first = layout
+            .rows
+            .iter()
+            .position(|r| r.line == row.line)
+            .unwrap_or(0);
+        let last = layout
+            .rows
+            .iter()
+            .rposition(|r| r.line == row.line)
+            .unwrap_or(first);
+        let row_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(
+                content.left(),
+                rect.top() + layout.top_pad + first as f32 * layout.row_h,
+            ),
+            egui::vec2(content.width(), (last + 1 - first) as f32 * layout.row_h),
+        );
+        painter.rect_filled(row_rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+
+    /// Paint every visual row and return the block's char map for hit testing.
+    fn paint_rows(
+        ui: &egui::Ui,
+        layout: &CodeLayout,
+        source: &str,
+        rect: egui::Rect,
+        mono: &egui::FontId,
+        marks: &LineMarks,
+    ) -> Vec<crate::justify::CharSpan> {
+        let selection_fill = crate::justify::selection_color(ui);
+        let other_fill = crate::justify::highlight_color(ui, false);
+        let current_fill = crate::justify::highlight_color(ui, true);
         let color = ui.visuals().text_color();
         let number_color = ui.visuals().weak_text_color();
-        let text_left = rect.left() + pad + gutter;
+        let text_left = rect.left() + layout.pad + layout.gutter;
+        let painter = ui.painter().clone();
         let mut chars = Vec::new();
-        for (row_index, row) in rows.iter().enumerate() {
+        for (row_index, row) in layout.rows.iter().enumerate() {
             let line_start = layout.line_starts.get(row.line).copied().unwrap_or(0);
-            let text = spec
-                .text
+            let text = source
                 .get(line_start + row.byte..line_start + row.byte + row.byte_len)
                 .unwrap_or("");
-            let pos = egui::Pos2::new(text_left, rect.top() + top_pad + row_index as f32 * row_h);
+            let pos = egui::Pos2::new(
+                text_left,
+                rect.top() + layout.top_pad + row_index as f32 * layout.row_h,
+            );
             // The number sits on the first visual row of its source line only;
             // wrapped continuations keep an empty gutter.
             if row.start == 0 {
                 let number = format!("{}", row.line + 1);
                 let galley = ui.fonts_mut(|f| f.layout_no_wrap(number, mono.clone(), number_color));
-                let x = text_left - cell * 0.5 - galley.size().x;
+                let x = text_left - layout.cell * 0.5 - galley.size().x;
                 painter.galley(egui::Pos2::new(x, pos.y), galley, number_color);
             }
             // Selection first, then search hits, both behind the glyphs.
-            let row_sel = sel_marks.get(row.line).map_or(&[][..], Vec::as_slice);
+            let row_sel = marks.selection.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, _) in &clip_marks(row_sel, row) {
-                let x = pos.x + line_width(ui, &prefix(text, mark_start), &mono);
-                let w = line_width(ui, &slice(text, mark_start, mark_end), &mono);
+                let x = pos.x + line_width(ui, &prefix(text, mark_start), mono);
+                let w = line_width(ui, &slice(text, mark_start, mark_end), mono);
                 painter.rect_filled(
-                    egui::Rect::from_min_size(egui::Pos2::new(x, pos.y), egui::vec2(w, row_h)),
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(x, pos.y),
+                        egui::vec2(w, layout.row_h),
+                    ),
                     0.0,
                     selection_fill,
                 );
             }
-            let row_marks = line_marks.get(row.line).map_or(&[][..], Vec::as_slice);
+            let row_marks = marks.hits.get(row.line).map_or(&[][..], Vec::as_slice);
             for &(mark_start, mark_end, is_current) in &clip_marks(row_marks, row) {
-                let x = pos.x + line_width(ui, &prefix(text, mark_start), &mono);
-                let w = line_width(ui, &slice(text, mark_start, mark_end), &mono);
+                let x = pos.x + line_width(ui, &prefix(text, mark_start), mono);
+                let w = line_width(ui, &slice(text, mark_start, mark_end), mono);
                 let fill = if is_current { current_fill } else { other_fill };
                 painter.rect_filled(
-                    egui::Rect::from_min_size(egui::Pos2::new(x, pos.y), egui::vec2(w, row_h)),
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(x, pos.y),
+                        egui::vec2(w, layout.row_h),
+                    ),
                     0.0,
                     fill,
                 );
@@ -304,16 +345,32 @@ impl CodeUi {
             let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), mono.clone(), color));
             let line_w = galley.size().x.max(1.0);
             chars.push(crate::justify::CharSpan {
-                start: spans.get(row.line).map_or(0, |&(start, _)| start) + row.start,
+                start: layout.spans.get(row.line).map_or(0, |&(start, _)| start) + row.start,
                 len: row.len,
-                rect: egui::Rect::from_min_size(pos, egui::vec2(line_w, row_h)),
+                rect: egui::Rect::from_min_size(pos, egui::vec2(line_w, layout.row_h)),
             });
             painter.galley(pos, galley, color);
         }
-        search.set_char_map(block, chars);
-        // Overlay the copy icon inside the block's top-right corner, at the
-        // reading-column edge for over-wide code, so it never takes layout
-        // space or moves with horizontal panning.
+        chars
+    }
+
+    /// Overlay the copy icon inside the block's top-right corner, at the
+    /// reading-column edge for over-wide code, so it never takes layout space
+    /// or moves with horizontal panning.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "icon placement needs the block rect, its pad, its text and sinks"
+    )]
+    fn copy_icon(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        occurrence: usize,
+        rect: egui::Rect,
+        pad: f32,
+        text: &str,
+        search: &mut SearchUi,
+    ) {
         let icon_size = 14.0 * self.zoom;
         let right = (rect.left() + self.column).min(rect.right()) - pad - 2.0 * self.zoom;
         let icon = egui::Rect::from_min_size(
@@ -328,12 +385,20 @@ impl CodeUi {
             "Copy code",
             backdrop,
         );
+        // Registered even when not clicked, so a press on the icon is not read
+        // as the start of a text selection.
         search.add_control(control, egui::CursorIcon::Default);
         if clicked {
-            ui.ctx().copy_text(spec.text.clone());
+            ui.ctx().copy_text(text.to_string());
             self.copied = true;
         }
     }
+}
+
+/// Highlight marks for the painted rows: selection first, then search hits.
+struct LineMarks {
+    selection: Vec<Vec<(usize, usize, bool)>>,
+    hits: Vec<Vec<(usize, usize, bool)>>,
 }
 
 /// Split `line` into visual rows no wider than `max_width`, as `(start, len)`
