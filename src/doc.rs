@@ -308,7 +308,6 @@ fn image_id_with_title(src: &str, alt: &str, title: &str) -> String {
     short_id(&canon)
 }
 
-/// Stable 16-hex-character id for a heading's level, text and occurrence.
 /// GitHub-style anchor slug from the heading's visible text: lowercase, spaces
 /// to `-`, keep letters, digits, `-` and `_`; everything else is dropped. Inline
 /// markup contributes its text (a link its label, never its destination).
@@ -397,6 +396,7 @@ fn looks_like_autolink(inner: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// Stable 16-hex-character id for a heading's level, text and occurrence.
 pub fn heading_id(level: u8, text: &str, occurrence: usize) -> String {
     short_id(&format!("{level}\u{1f}{text}\u{1f}{occurrence}"))
 }
@@ -701,9 +701,6 @@ fn is_paragraph_continuation(line: &str) -> bool {
     }
 }
 
-/// Drop the 1–3 space hanging indent CommonMark allows on paragraph
-/// continuation lines, so it never becomes a stray gap when the paragraph is
-/// re-wrapped by the justified painter.
 /// A paragraph line with trailing CR/LF removed. Two or more trailing spaces
 /// mean a hard break: they become a backslash before the join newline, which
 /// [`crate::justify::parse_inline`] turns into a forced break. `allow_break` is
@@ -723,6 +720,9 @@ fn paragraph_line(line: &str, allow_break: bool) -> String {
     }
 }
 
+/// Drop the 1–3 space hanging indent CommonMark allows on paragraph
+/// continuation lines, so it never becomes a stray gap when the paragraph is
+/// re-wrapped by the justified painter.
 fn strip_hanging_indent(line: &str) -> &str {
     let n = line.len() - line.trim_start_matches(' ').len();
     &line[n.min(3)..]
@@ -1183,10 +1183,6 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
     }
 }
 
-/// Parse a full table block (header, delimiter row, then data rows) into a
-/// `TableSpec`. The delimiter row must have the same cell count as the header
-/// and each cell must match `:?-{1,}:?`. Malformed blocks return `None`, so
-/// the caller can fall back to emitting the lines verbatim.
 /// Emit raw block lines between blank lines, so a quote block starts and ends
 /// cleanly beside a table placeholder.
 fn push_verbatim_block(out: &mut String, lines: &[&str]) {
@@ -1366,6 +1362,10 @@ fn table_cell(c: &str, refs: &HashMap<String, String>, doc_dir: &Path) -> String
     )
 }
 
+/// Parse a full table block (header, delimiter row, then data rows) into a
+/// `TableSpec`. The delimiter row must have the same cell count as the header
+/// and each cell must match `:?-{1,}:?`. Malformed blocks return `None`, so
+/// the caller can fall back to emitting the lines verbatim.
 pub fn parse_table_block(lines: &[&str]) -> Option<TableSpec> {
     if lines.len() < 2 {
         return None;
@@ -1908,9 +1908,6 @@ fn task_suffix(rest: &str) -> Option<(bool, &str)> {
     }
 }
 
-/// True when `line` is one standalone image paragraph, allowing CommonMark's
-/// up-to-three-space paragraph indent. A leading tab is four columns, and four
-/// or more columns stay indented code.
 /// Collect `[id]: url "title"` definitions, returning the map and the line
 /// indices that must not be rendered. Fences are skipped.
 fn collect_reference_definitions(
@@ -2193,6 +2190,9 @@ fn autolink_at(s: &str) -> Option<(usize, String)> {
     Some((word.len(), format!("mailto:{word}")))
 }
 
+/// True when `line` is one standalone image paragraph, allowing CommonMark's
+/// up-to-three-space paragraph indent. A leading tab is four columns, and four
+/// or more columns stay indented code.
 fn is_standalone_image_start(line: &str) -> bool {
     let t = line.trim_end_matches(['\r', '\n']);
     let body = t.trim_start_matches([' ', '\t']);
