@@ -20,6 +20,7 @@ use super::geometry::{
     clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, popup_zoom_input,
     zoom_anchored,
 };
+use super::raster::{capped_scale, MAX_TEXTURE_PIXELS, MAX_TEXTURE_SIDE};
 use super::table::table_pad;
 use super::{catch_worker, lock, MAX_WORKERS};
 
@@ -873,8 +874,23 @@ fn texture_target(src: [u32; 2], display: (f32, f32), ppp: f32) -> [u32; 2] {
     let req_w = (display.0 * ppp).ceil().max(1.0);
     let req_h = (display.1 * ppp).ceil().max(1.0);
     let scale = (req_w / sw as f32).min(req_h / sh as f32).clamp(0.0, 1.0);
-    let tw = ((sw as f32 * scale).round() as u32).clamp(1, sw);
-    let th = ((sh as f32 * scale).round() as u32).clamp(1, sh);
+    // The same side and pixel budget the diagram rasterizer enforces: egui
+    // debug-asserts (and the GPU rejects) a texture above `max_texture_side`.
+    let scale = capped_scale(sw as f32, sh as f32, scale);
+    let mut tw = ((sw as f32 * scale).round() as u32)
+        .clamp(1, sw)
+        .min(MAX_TEXTURE_SIDE);
+    let mut th = ((sh as f32 * scale).round() as u32)
+        .clamp(1, sh)
+        .min(MAX_TEXTURE_SIDE);
+    // Rounding both sides up can leave the product a little over the budget.
+    while u64::from(tw) * u64::from(th) > MAX_TEXTURE_PIXELS as u64 {
+        if tw >= th {
+            tw = tw.saturating_sub(1).max(1);
+        } else {
+            th = th.saturating_sub(1).max(1);
+        }
+    }
     [tw, th]
 }
 
@@ -1180,6 +1196,30 @@ mod tests {
             assert_eq!(texture_target([64, 64], (64.0, 64.0), 1.0), [64, 64]);
             // Degenerate input keeps at least one pixel.
             assert_eq!(texture_target([64, 64], (0.0, 0.0), 1.0), [1, 1]);
+        }
+
+        #[test]
+        fn image_texture_reuses_the_shared_gpu_caps() {
+            // The zoom overlay used to size the upload from display x density
+            // with no cap. Reuse the diagram raster's side/pixel budget.
+            use crate::app::geometry::popup_fit_size;
+            use crate::app::raster::{MAX_TEXTURE_PIXELS, MAX_TEXTURE_SIDE};
+            let (bw, bh) =
+                popup_fit_size((10_000.0, 5_000.0), 3.0, 2_700.0, egui::vec2(1500.0, 900.0));
+            let (dw, dh) = (bw * 3.0, bh * 3.0);
+            let target = texture_target([10_000, 5_000], (dw, dh), 2.0);
+            assert!(
+                target[0] > 1 && target[1] > 1,
+                "a picture is still requested: {target:?}"
+            );
+            assert!(
+                target[0] <= MAX_TEXTURE_SIDE && target[1] <= MAX_TEXTURE_SIDE,
+                "side cap: {target:?} <= {MAX_TEXTURE_SIDE}"
+            );
+            assert!(
+                u64::from(target[0]) * u64::from(target[1]) <= MAX_TEXTURE_PIXELS as u64,
+                "pixel cap: {target:?} <= {MAX_TEXTURE_PIXELS}"
+            );
         }
 
         #[test]
