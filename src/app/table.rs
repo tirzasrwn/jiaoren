@@ -39,6 +39,8 @@ pub(crate) struct TableUi {
     row_heights: HashMap<String, HashMap<usize, Vec<f32>>>,
     /// Document zoom, so grid spacing and minimum widths shrink with the text.
     zoom: f32,
+    /// The document reading column recorded for this frame.
+    column: f32,
 }
 
 impl TableUi {
@@ -53,13 +55,18 @@ impl TableUi {
             hover: RowHover::default(),
             row_heights: HashMap::new(),
             zoom: 1.0,
+            column: 0.0,
         }
     }
 
-    /// Restart occurrence counters at the top of the document, once per frame.
-    pub(crate) fn begin_frame(&mut self, zoom: f32) {
+    /// Record the document's reading column and zoom once per frame, before the
+    /// viewer runs. `ui.available_width()` inside the html hook is not that
+    /// column: it is the scroll content width, which a wide table has already
+    /// inflated.
+    pub(crate) fn begin_frame(&mut self, column: f32, zoom: f32) {
         self.occurrences.clear();
         self.zoom = zoom;
+        self.column = column;
     }
 
     pub(crate) fn reset(&mut self, tables: HashMap<String, TableSpec>) {
@@ -93,7 +100,7 @@ impl TableUi {
             return;
         }
         let occurrence = next_occurrence(&mut self.occurrences, id);
-        let available = ui.available_width();
+        let available = self.column;
         let spacing = ui.spacing().item_spacing.x;
         let widths = column_widths(
             &mut self.widths,
@@ -859,6 +866,7 @@ mod tests {
         use super::super::visible_text;
         use super::super::RowHover;
         use super::super::SearchUi;
+        use super::super::TableUi;
         use crate::doc::TableSpec;
         use std::collections::HashMap;
 
@@ -1020,6 +1028,27 @@ mod tests {
             assert_eq!(next_occurrence(&mut occurrences, "b"), 0);
             occurrences.clear();
             assert_eq!(next_occurrence(&mut occurrences, "a"), 0);
+        }
+
+        #[test]
+        fn table_width_follows_the_column_not_the_hook_width() {
+            // The html hook's `ui.available_width()` is the scroll content width,
+            // not the reading column: a page shown in a wide ui must still lay its
+            // table out to the column recorded for the frame.
+            let s = spec(&["h1", "h2"], &[&["a", "b"]]);
+            let mut tables = TableUi::new(HashMap::from([("t".to_string(), s)]));
+            tables.begin_frame(200.0, 1.0);
+            egui::__run_test_ui(|ui| {
+                ui.set_width(1200.0);
+                let mut search = SearchUi::new();
+                tables.show(ui, "t", &mut search);
+            });
+            let (_, _, _, widths) = tables.widths.get("t").expect("widths measured");
+            let total: f32 = widths.iter().sum();
+            assert!(
+                total <= 200.5,
+                "table must stay inside the 200 pt column, got {total}"
+            );
         }
 
         #[test]

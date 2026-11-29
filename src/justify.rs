@@ -1607,45 +1607,68 @@ fn justified_grow(
 fn split_overwide<'a>(ui: &egui::Ui, words: Vec<Word<'a>>, column: f32) -> Vec<Word<'a>> {
     let mut out = Vec::with_capacity(words.len());
     for word in words {
-        if word.width <= column || word.frags.len() != 1 {
-            out.push(word);
-            continue;
-        }
-        let frag = &word.frags[0];
-        let measure = |s: &str| layout(ui, s, &frag.format).size().x;
-        let parts = split_token(&frag.text, column, measure);
-        if parts.len() <= 1 {
-            out.push(word);
-            continue;
-        }
-        let first = out.len();
-        let mut part_offset = 0usize;
-        for part in parts {
-            let chars = part.chars().count();
-            let galley = layout(ui, &part, &frag.format);
-            let width = galley.size().x;
-            let offset = frag.offset + part_offset;
-            part_offset += chars;
-            out.push(Word {
-                frags: vec![Frag {
-                    kind: frag.kind.clone(),
-                    color: frag.color,
-                    format: frag.format.clone(),
-                    text: Cow::Owned(part),
-                    chars,
-                    offset,
-                    galley,
-                    width,
-                }],
-                width,
-                glued: true,
-                split: true,
-                force_break: false,
-            });
-        }
-        out[first].glued = false;
+        push_fitting(ui, word, column, &mut out);
     }
     out
+}
+
+/// Append `word` to `out` as pieces that each fit `column`: over-wide words
+/// break at frag boundaries first (a word can hold a code span plus its trailing
+/// punctuation), then inside a single frag at separators or a hard cut. Left
+/// whole when it already fits, so text never bleeds out of a table cell.
+fn push_fitting<'a>(ui: &egui::Ui, word: Word<'a>, column: f32, out: &mut Vec<Word<'a>>) {
+    if word.width <= column {
+        out.push(word);
+        return;
+    }
+    if word.frags.len() > 1 {
+        let glued = word.glued;
+        for (i, frag) in word.frags.into_iter().enumerate() {
+            let width = frag.width;
+            let piece = Word {
+                frags: vec![frag],
+                width,
+                glued: i == 0 && glued,
+                split: true,
+                force_break: false,
+            };
+            push_fitting(ui, piece, column, out);
+        }
+        return;
+    }
+    let frag = &word.frags[0];
+    let measure = |s: &str| layout(ui, s, &frag.format).size().x;
+    let parts = split_token(&frag.text, column, measure);
+    if parts.len() <= 1 {
+        out.push(word);
+        return;
+    }
+    let first = out.len();
+    let mut part_offset = 0usize;
+    for part in parts {
+        let chars = part.chars().count();
+        let galley = layout(ui, &part, &frag.format);
+        let width = galley.size().x;
+        let offset = frag.offset + part_offset;
+        part_offset += chars;
+        out.push(Word {
+            frags: vec![Frag {
+                kind: frag.kind.clone(),
+                color: frag.color,
+                format: frag.format.clone(),
+                text: Cow::Owned(part),
+                chars,
+                offset,
+                galley,
+                width,
+            }],
+            width,
+            glued: true,
+            split: true,
+            force_break: false,
+        });
+    }
+    out[first].glued = false;
 }
 
 /// Screen span of a selection on one line's placements: from the first selected
@@ -2426,6 +2449,20 @@ mod tests {
     mod split {
         use super::super::*;
 
+        /// A ui with real fonts: `egui::__run_test_ui` empties the font set, so
+        /// every measured width there is 0 and wrapping cannot be exercised.
+        fn with_fonts_ui(f: impl FnOnce(&mut egui::Ui)) {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(egui::FontDefinitions::default());
+            let mut f = Some(f);
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                if let Some(f) = f.take() {
+                    f(ui);
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+
         #[test]
         fn splits_prefer_separators_and_lose_nothing() {
             let m = |s: &str| s.chars().count() as f32 * 10.0; // fake measure
@@ -2483,6 +2520,26 @@ mod tests {
             let parts = split_token(&word, 100.0, m);
             assert_eq!(parts.concat(), word);
             assert!(longest.get() <= 11, "measured {} chars", longest.get());
+        }
+
+        #[test]
+        fn splits_a_mixed_run_word_at_its_frag_boundaries() {
+            // `code`, in a narrow cell is one word holding two frags: without a
+            // split at the frag boundary the token bleeds into the next column.
+            let runs = parse_inline("`src/mermaid.rs:474-489`, x");
+            with_fonts_ui(|ui| {
+                let column = 60.0;
+                let words = split_overwide(ui, build_words(ui, &runs, None), column);
+                let wide: Vec<f32> = words
+                    .iter()
+                    .filter(|w| w.width > column)
+                    .map(|w| w.width)
+                    .collect();
+                assert!(
+                    wide.is_empty(),
+                    "words over the {column} pt column: {wide:?}"
+                );
+            });
         }
 
         #[test]

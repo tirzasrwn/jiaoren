@@ -2148,7 +2148,7 @@ impl App {
                         let html_fn = &self.html_fn;
                         let cache = &mut self.cache;
                         let md = &self.prepared.markdown;
-                        self.tables.borrow_mut().begin_frame(z);
+                        self.tables.borrow_mut().begin_frame(col, z);
                         self.lists.borrow_mut().begin_frame(col);
                         self.paragraphs.borrow_mut().begin_frame(col);
                         self.quotes.borrow_mut().begin_frame(col);
