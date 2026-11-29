@@ -593,7 +593,7 @@ fn combine(outer: &RunKind, inner: RunKind) -> RunKind {
 /// `gaps[i]` is the gap before word `i` (ignored at the start of a line), so
 /// pieces of one token can be glued together with a zero gap.
 #[cfg(test)]
-pub fn wrap_words(widths: &[f32], gaps: &[f32], column: f32) -> Vec<Vec<usize>> {
+fn wrap_words(widths: &[f32], gaps: &[f32], column: f32) -> Vec<Vec<usize>> {
     let breaks = vec![false; widths.len()];
     wrap_words_with_breaks(widths, gaps, &breaks, column)
 }
@@ -653,7 +653,7 @@ fn break_priority(c: char) -> u8 {
 /// `max_width` forms its own piece, so the loop always advances and no character
 /// is ever dropped. Prefixes are measured once per candidate, never the whole
 /// remaining suffix, so a huge token stays linear in layouts.
-pub fn split_token(word: &str, max_width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
+fn split_token(word: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0;
     while start < word.len() {
@@ -985,21 +985,6 @@ fn fragment_plan(runs: &[Run]) -> Vec<PlanFragment<'_>> {
         }
     }
     plan
-}
-
-/// Paint-level word grouping: each entry is `(gap_before, fragment texts)`.
-/// Mirrors `build_words`: a fragment with `gap_before` starts a new word, the
-/// rest glue into the current one.
-#[cfg(test)]
-fn word_plan(runs: &[Run]) -> Vec<(bool, Vec<String>)> {
-    let mut words: Vec<(bool, Vec<String>)> = Vec::new();
-    for fragment in fragment_plan(runs) {
-        match words.last_mut() {
-            Some((_, texts)) if !fragment.gap_before => texts.push(fragment.text.to_string()),
-            _ => words.push((fragment.gap_before, vec![fragment.text.to_string()])),
-        }
-    }
-    words
 }
 
 /// Lay out one text fragment and append it to the current word, opening a new
@@ -1506,33 +1491,11 @@ fn paint_at(
         // One chip per visual line, from the first selected glyph to the last,
         // so the spaces between words are covered and the line reads as one
         // continuous highlight — the way a browser or a PDF reader selects.
-        let mut selection_span: Option<(f32, f32)> = None;
-        if let Some((sel_start, sel_end)) = highlights.selection {
-            let mut lo = f32::INFINITY;
-            let mut hi = f32::NEG_INFINITY;
-            for (frag, frag_x) in &placements {
-                let frag_start = frag.offset;
-                let frag_end = frag_start + frag.chars;
-                let start = sel_start.max(frag_start);
-                let end = sel_end.min(frag_end);
-                if start >= end {
-                    continue;
-                }
-                let prefix_end = byte_at(&frag.text, start - frag_start);
-                let piece_end = byte_at(&frag.text, end - frag_start);
-                let prefix_w = layout(ui, &frag.text[..prefix_end], &frag.format).size().x;
-                let piece_w = layout(ui, &frag.text[prefix_end..piece_end], &frag.format)
-                    .size()
-                    .x;
-                lo = lo.min(frag_x + prefix_w);
-                hi = hi.max(frag_x + prefix_w + piece_w);
-            }
-            if hi > lo {
-                selection_span = Some((lo, hi));
-            }
-        }
+        let selection_chip = highlights
+            .selection
+            .and_then(|selection| selection_span(ui, &placements, selection));
         let has_code = placements.iter().any(|(frag, _)| frag.kind.is_code());
-        for pass in row_passes(has_code, selection_span.is_some()) {
+        for pass in row_passes(has_code, selection_chip.is_some()) {
             match pass {
                 RowPass::CodeBackgrounds => {
                     for (frag, frag_x) in &placements {
@@ -1542,7 +1505,7 @@ fn paint_at(
                     }
                 }
                 RowPass::Selection => {
-                    if let Some((lo, hi)) = selection_span {
+                    if let Some((lo, hi)) = selection_chip {
                         painter.rect_filled(
                             Rect::from_min_size(Pos2::new(lo, y), egui::vec2(hi - lo, row_h)),
                             0.0,
@@ -1650,7 +1613,7 @@ fn split_overwide<'a>(ui: &egui::Ui, words: Vec<Word<'a>>, column: f32) -> Vec<W
         }
         let frag = &word.frags[0];
         let measure = |s: &str| layout(ui, s, &frag.format).size().x;
-        let parts = split_token(&frag.text, column, &measure);
+        let parts = split_token(&frag.text, column, measure);
         if parts.len() <= 1 {
             out.push(word);
             continue;
@@ -1683,6 +1646,37 @@ fn split_overwide<'a>(ui: &egui::Ui, words: Vec<Word<'a>>, column: f32) -> Vec<W
         out[first].glued = false;
     }
     out
+}
+
+/// Screen span of a selection on one line's placements: from the first selected
+/// glyph to the last, covering the gaps between words so the row reads as one
+/// continuous chip. `None` when nothing on this line is selected.
+fn selection_span(
+    ui: &egui::Ui,
+    placements: &[(&Frag<'_>, f32)],
+    selection: (usize, usize),
+) -> Option<(f32, f32)> {
+    let (sel_start, sel_end) = selection;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (frag, frag_x) in placements {
+        let frag_start = frag.offset;
+        let frag_end = frag_start + frag.chars;
+        let start = sel_start.max(frag_start);
+        let end = sel_end.min(frag_end);
+        if start >= end {
+            continue;
+        }
+        let prefix_end = byte_at(&frag.text, start - frag_start);
+        let piece_end = byte_at(&frag.text, end - frag_start);
+        let prefix_w = layout(ui, &frag.text[..prefix_end], &frag.format).size().x;
+        let piece_w = layout(ui, &frag.text[prefix_end..piece_end], &frag.format)
+            .size()
+            .x;
+        lo = lo.min(frag_x + prefix_w);
+        hi = hi.max(frag_x + prefix_w + piece_w);
+    }
+    (hi > lo).then_some((lo, hi))
 }
 
 /// Screen span of one match on a line's placements, including the gap when the
@@ -2269,7 +2263,7 @@ mod tests {
     }
 
     mod fragment_offsets {
-        use super::super::{fragment_plan, parse_inline, search_text, word_plan, Run, RunKind};
+        use super::super::{build_words, fragment_plan, parse_inline, search_text, Run, RunKind};
 
         #[test]
         fn every_fragment_offset_matches_its_text_in_the_model() {
@@ -2313,14 +2307,24 @@ mod tests {
                     kind: RunKind::Text,
                 }]
             );
-            assert_eq!(
-                word_plan(&runs),
-                vec![
-                    (true, vec!["a".to_string()]),
-                    (true, vec!["``".to_string()]),
-                    (true, vec!["b".to_string()]),
-                ]
-            );
+            egui::__run_test_ui(|ui| {
+                let plan: Vec<(bool, String)> = build_words(ui, &runs, None)
+                    .iter()
+                    .map(|word| {
+                        let text: String =
+                            word.frags.iter().map(|frag| frag.text.as_ref()).collect();
+                        (!word.glued, text)
+                    })
+                    .collect();
+                assert_eq!(
+                    plan,
+                    vec![
+                        (true, "a".to_string()),
+                        (true, "``".to_string()),
+                        (true, "b".to_string()),
+                    ]
+                );
+            });
         }
     }
 
@@ -2425,7 +2429,7 @@ mod tests {
         #[test]
         fn splits_prefer_separators_and_lose_nothing() {
             let m = |s: &str| s.chars().count() as f32 * 10.0; // fake measure
-            let parts = split_token("src/db/schema.ts:293-311", 100.0, &m);
+            let parts = split_token("src/db/schema.ts:293-311", 100.0, m);
             assert!(parts.len() > 1);
             assert_eq!(parts.concat(), "src/db/schema.ts:293-311");
             assert!(parts.iter().all(|p| m(p) <= 100.0));
@@ -2436,7 +2440,7 @@ mod tests {
             let m = |s: &str| s.chars().count() as f32 * 10.0;
             for n in [300, 500] {
                 let word = "a".repeat(n);
-                let parts = split_token(&word, 100.0, &m);
+                let parts = split_token(&word, 100.0, m);
                 assert_eq!(parts.concat(), word);
                 assert!(parts.iter().all(|p| m(p) <= 100.0));
             }
@@ -2445,9 +2449,9 @@ mod tests {
         #[test]
         fn keeps_whole_tokens_that_fit_and_splits_slash_runs() {
             let m = |s: &str| s.chars().count() as f32 * 10.0;
-            assert_eq!(split_token("abcdefghij", 100.0, &m), vec!["abcdefghij"]);
-            assert_eq!(split_token("alpha/", 60.0, &m), vec!["alpha/"]);
-            let parts = split_token("//////////", 30.0, &m);
+            assert_eq!(split_token("abcdefghij", 100.0, m), vec!["abcdefghij"]);
+            assert_eq!(split_token("alpha/", 60.0, m), vec!["alpha/"]);
+            let parts = split_token("//////////", 30.0, m);
             assert_eq!(parts.concat(), "//////////");
             assert!(parts.iter().all(|p| m(p) <= 30.0));
         }
@@ -2455,7 +2459,7 @@ mod tests {
         #[test]
         fn breaks_after_separator_not_before() {
             let m = |s: &str| s.chars().count() as f32 * 10.0;
-            let parts = split_token("alpha/beta/gamma", 60.0, &m);
+            let parts = split_token("alpha/beta/gamma", 60.0, m);
             assert_eq!(parts, vec!["alpha/", "beta/", "gamma"]);
         }
 
@@ -2463,7 +2467,7 @@ mod tests {
         fn skips_a_separator_that_leaves_the_piece_less_than_half_full() {
             let m = |s: &str| s.chars().count() as f32 * 10.0;
             let word = format!("a-{}", "b".repeat(40));
-            let parts = split_token(&word, 100.0, &m);
+            let parts = split_token(&word, 100.0, m);
             assert_eq!(parts[0], "a-bbbbbbbb");
             assert_eq!(parts.concat(), word);
         }
@@ -2476,7 +2480,7 @@ mod tests {
                 s.chars().count() as f32 * 10.0
             };
             let word = "a/".repeat(50_000);
-            let parts = split_token(&word, 100.0, &m);
+            let parts = split_token(&word, 100.0, m);
             assert_eq!(parts.concat(), word);
             assert!(longest.get() <= 11, "measured {} chars", longest.get());
         }
@@ -2485,7 +2489,7 @@ mod tests {
         fn splits_multibyte_without_panicking() {
             let m = |s: &str| s.chars().count() as f32 * 10.0;
             let word = "数据库查询接口超长标识符😀😀😀";
-            let parts = split_token(word, 40.0, &m);
+            let parts = split_token(word, 40.0, m);
             assert_eq!(parts.concat(), word);
             assert!(parts.iter().all(|p| m(p) <= 40.0), "{parts:?}");
             assert_eq!(parts[0].chars().count(), 4);
