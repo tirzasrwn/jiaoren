@@ -226,6 +226,16 @@ fn size_changed_repaint(
     changed
 }
 
+/// Which overlay owns the keyboard this frame. Passed as one value so the key
+/// router cannot be called with the flags in a different order.
+#[derive(Clone, Copy, Default)]
+struct Overlays {
+    popup: bool,
+    prompt: bool,
+    help: bool,
+    toc: bool,
+}
+
 /// Whether this frame's keys reach the document action path. The search prompt,
 /// the `?` help, the heading index and a diagram/image popup each own the
 /// keyboard while open, so a paging key must not scroll the document behind them.
@@ -1718,181 +1728,31 @@ impl App {
             }
         }
     }
-}
-
-/// Arm the frame that runs the debounced prefs write.
-fn arm_prefs_save(ctx: &egui::Context) {
-    ctx.request_repaint_after(crate::prefs::SAVE_DELAY);
-}
-
-impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.remember_position();
-        if self.prefs_save.flush() {
-            self.persist_prefs();
-        }
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_downloads(ctx);
-        self.prefs_tick(ctx);
-        self.diagrams.borrow_mut().poll(ctx);
-        self.images.borrow_mut().poll(ctx);
-        self.watch_tick(ctx);
-        if let Some(rx) = self.font_rx.take() {
-            let mut done = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(crate::fonts::FontMsg::Progress(pct)) => self.font_progress = Some(pct),
-                    Ok(crate::fonts::FontMsg::Done(Ok(defs))) => {
-                        ctx.set_fonts(defs);
-                        // `set_fonts` takes effect on the next pass; ask for it
-                        // or the swap waits for the next input event.
-                        ctx.request_repaint();
-                        if self.font_progress.take().is_some() && self.download_rx.is_none() {
-                            // Fast downloads can finish before the first frame;
-                            // leave a visible confirmation once nothing else is
-                            // still downloading.
-                            self.set_status("font ready");
-                        }
-                        done = true;
-                        break;
-                    }
-                    Ok(crate::fonts::FontMsg::Done(Err(e))) => {
-                        // Another jr instance may have finished the cache while
-                        // this download failed; prefer that over a scary status.
-                        if let Some(defs) = crate::fonts::cached(&crate::mermaid::cache_root()) {
-                            ctx.set_fonts(defs);
-                            self.set_status("font ready");
-                        } else {
-                            eprintln!("font download failed: {e}");
-                            self.set_status_for(
-                                format!("font download failed: {e}; using the system font"),
-                                Duration::from_secs(8),
-                            );
-                        }
-                        self.font_progress = None;
-                        done = true;
-                        ctx.request_repaint();
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        // The worker died without a verdict: same fallback, and
-                        // no 100 ms repaint loop forever.
-                        self.font_progress = None;
-                        done = true;
-                        self.set_status(font_failure_status());
-                        ctx.request_repaint();
-                        break;
-                    }
-                }
-            }
-            if !done {
-                self.font_rx = Some(rx);
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // A resize exposes a band egui may leave black until some later event.
-        // Record the root size and, on a change, ask for the pass that fills it.
-        size_changed_repaint(ui.ctx(), &mut self.last_view_size, ui.available_size());
+    /// A link clicked last frame asked for a heading anchor: jump to the heading
+    /// that owns the slug, remembering where the reader was.
+    fn jump_to_clicked_anchor(&mut self, ctx: &egui::Context) {
         // A link clicked last frame asked for a heading anchor.
-        if let Some(slug) = ui
-            .ctx()
-            .data_mut(|d| d.remove_temp::<String>(egui::Id::new("jiaoren-anchor")))
+        if let Some(slug) =
+            ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("jiaoren-anchor")))
         {
             if let Some(block) = self.search.borrow().anchor_block(&anchor_key(&slug)) {
                 self.jumps.record(self.scroll_y);
                 self.jump_to = Some(block);
-                ui.ctx().request_repaint();
+                ctx.request_repaint();
             }
         }
-        // Keep egui's window chrome and the mermaid renders on one theme.
-        if self.applied_theme != Some(self.theme) {
-            apply_theme(ui.ctx(), self.theme);
-            self.applied_theme = Some(self.theme);
-        }
-        // The popup owns the keyboard and the wheel while it is open; the
-        // document behind it must not scroll or react to `t`, `r`, `q`, `0`.
-        let popup_open =
-            self.diagrams.borrow().popup.is_some() || self.images.borrow().popup.is_some();
-        let (mut popup_closed_at, popup_closed_with_ctrl) = {
-            let d = self.diagrams.borrow();
-            let i = self.images.borrow();
-            let closed = match (d.popup_closed_at, i.popup_closed_at) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            (closed, d.popup_closed_with_ctrl || i.popup_closed_with_ctrl)
-        };
-        // Turn this frame's key presses into viewer actions.
-        let now = Instant::now();
-        let input_time = ui.input(|i| i.time);
-        // Ctrl holds one Ctrl+C decision: autorepeats arrive as bare Copy
-        // events with no repeat flag, so re-arm only after Ctrl is released.
-        self.copy_guard
-            .observe_modifiers(ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
-        // X autorepeat starts after ~660 ms, outlasting the 0.30 s guard, so
-        // keep the guard alive while the Ctrl that closed a popup is held.
-        // After release the normal 0.30 s window applies.
-        if popup_closed_with_ctrl {
-            if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
-                self.diagrams.borrow_mut().popup_closed_at = Some(input_time);
-                self.images.borrow_mut().popup_closed_at = Some(input_time);
-                popup_closed_at = Some(input_time);
-            } else {
-                self.diagrams.borrow_mut().popup_closed_with_ctrl = false;
-                self.images.borrow_mut().popup_closed_with_ctrl = false;
-            }
-        }
-        let suppress_quit = quit_suppressed(input_time, popup_closed_at);
-        let prompt_open = self.search.borrow().is_open();
-        // The `?` overlay owns the keyboard while it is up: Esc, `q`, `?`, Ctrl+C
-        // or a click closes it and every other key is dropped, so no stray key
-        // can scroll or quit from behind a help screen. Snapshotted before the
-        // close so the closing press is swallowed too instead of toggling the
-        // overlay back on.
-        let help_open = self.keys_help;
-        if help_open {
-            let close = ui.input(|i| {
-                i.key_pressed(egui::Key::Escape)
-                    || i.key_pressed(egui::Key::Questionmark)
-                    || i.key_pressed(egui::Key::Q)
-                    // Ctrl+C reaches winit as `Copy`; accept either form.
-                    || (i.key_pressed(egui::Key::C) && (i.modifiers.ctrl || i.modifiers.command))
-                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
-                    || i.pointer.primary_pressed()
-            });
-            if close {
-                self.keys_help = false;
-                ui.ctx().request_repaint();
-            }
-        }
-        // Tab index overlay: its own keys, swallowed like the help screen.
-        let toc_open = self.toc.open;
-        if toc_open && !help_open {
-            self.toc_input(ui);
-        }
-        // Pointer selection runs before the scroll area so a press on text can
-        // suppress drag-panning in the same frame.
-        if !popup_open && !prompt_open && !help_open && !toc_open {
-            self.process_selection(ui);
-        }
-        // If a release/focus-loss happened while the prompt/popup blocked the
-        // pointer path, do not keep SelectArea drag-panning disabled.
-        if !ui.input(|i| i.pointer.primary_down()) {
-            // A missed release must also stop edge auto-scroll, or the document
-            // keeps scrolling (and repainting) under whatever is open.
-            self.autoscroll = 0.0;
-            let mut s = self.search.borrow_mut();
-            if s.selection.dragging {
-                s.selection.dragging = false;
-                self.select_press = None;
-            }
-        }
+    }
+
+    /// Turn this frame's key presses into viewer actions. The prompt, the help
+    /// overlay, the index and the popups each own the keyboard for the frame,
+    /// so the routing order here is the keyboard model.
+    fn handle_keys(
+        &mut self,
+        ui: &egui::Ui,
+        overlays: Overlays,
+        suppress_quit: bool,
+        now: Instant,
+    ) -> Vec<Action> {
         let mut acts: Vec<Action> = Vec::new();
         // Edge auto-scroll moves the document under a held selection drag; the
         // scroll area clamps the target to the content range.
@@ -1911,7 +1771,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
         }
-        if !popup_open && prompt_open && !help_open {
+        if !overlays.popup && overlays.prompt && !overlays.help {
             // Raw vim-style input: no widget, no focus. Events are consumed in
             // order and stop at Enter; later text cannot join the pattern.
             let batch = ui.input(|i| read_search_batch(&i.events));
@@ -1979,13 +1839,14 @@ impl eframe::App for App {
                     }
                 }
             }
-        } else if popup_open {
+        } else if overlays.popup {
             // The overlay owns the keys, but the theme it draws with can still
             // be switched with `t`.
             if ui.input(|i| overlay_theme_toggle(&i.events)) {
                 acts.push(Action::ToggleTheme);
             }
-        } else if document_takes_keys(popup_open, prompt_open, help_open, toc_open) {
+        } else if document_takes_keys(overlays.popup, overlays.prompt, overlays.help, overlays.toc)
+        {
             // Once `/` opens the prompt in this batch, later keys are text for
             // the prompt, not viewer actions (`q`, `t`, `n`, …).
             let mut search_opened = false;
@@ -2038,7 +1899,12 @@ impl eframe::App for App {
                 }
             });
         }
-        let page_h = ui.available_height();
+        acts
+    }
+
+    /// Run this frame's viewer actions in key order. `page_h` is the viewport
+    /// height captured before the document is laid out.
+    fn apply_actions(&mut self, ui: &egui::Ui, acts: Vec<Action>, page_h: f32) {
         let mut cancel_done = false;
         for act in acts {
             if act == Action::CancelOrQuit {
@@ -2172,13 +2038,11 @@ impl eframe::App for App {
                 Action::Quit => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
-        {
-            let mut d = self.diagrams.borrow_mut();
-            d.theme = self.theme;
-            d.zoom = self.zoom;
-            d.scroll_y = self.scroll_y;
-        }
+    }
 
+    /// Lay out and paint the document, returning the reading-column width the
+    /// overlays reuse. Also folds this frame's scroll result back into `self`.
+    fn draw_document(&mut self, ui: &mut egui::Ui, popup_open: bool) -> f32 {
         // The reading column this frame, reused by the popup after the document.
         let mut column = 0.0;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -2348,6 +2212,19 @@ impl eframe::App for App {
             // Hand the per-frame map back so the next frame can reuse it.
             std::mem::swap(&mut ui.style_mut().text_styles, &mut self.styles);
         });
+
+        column
+    }
+
+    /// Paint everything above the document, then the status line and the final
+    /// cursor. Drawn after the document so an overlay sits above it.
+    fn draw_overlays(
+        &mut self,
+        ui: &mut egui::Ui,
+        popup_open: bool,
+        prompt_open: bool,
+        column: f32,
+    ) {
         // Drawn last so the foreground overlay sits above the document. Images
         // and diagrams never share the overlay: whichever opened clears the
         // other. A click on an image closes a stale diagram popup, and vice
@@ -2409,6 +2286,190 @@ impl eframe::App for App {
                 ui.ctx().output_mut(|o| o.cursor_icon = cursor);
             }
         }
+    }
+}
+
+/// Arm the frame that runs the debounced prefs write.
+fn arm_prefs_save(ctx: &egui::Context) {
+    ctx.request_repaint_after(crate::prefs::SAVE_DELAY);
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remember_position();
+        if self.prefs_save.flush() {
+            self.persist_prefs();
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_downloads(ctx);
+        self.prefs_tick(ctx);
+        self.diagrams.borrow_mut().poll(ctx);
+        self.images.borrow_mut().poll(ctx);
+        self.watch_tick(ctx);
+        if let Some(rx) = self.font_rx.take() {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::fonts::FontMsg::Progress(pct)) => self.font_progress = Some(pct),
+                    Ok(crate::fonts::FontMsg::Done(Ok(defs))) => {
+                        ctx.set_fonts(defs);
+                        // `set_fonts` takes effect on the next pass; ask for it
+                        // or the swap waits for the next input event.
+                        ctx.request_repaint();
+                        if self.font_progress.take().is_some() && self.download_rx.is_none() {
+                            // Fast downloads can finish before the first frame;
+                            // leave a visible confirmation once nothing else is
+                            // still downloading.
+                            self.set_status("font ready");
+                        }
+                        done = true;
+                        break;
+                    }
+                    Ok(crate::fonts::FontMsg::Done(Err(e))) => {
+                        // Another jr instance may have finished the cache while
+                        // this download failed; prefer that over a scary status.
+                        if let Some(defs) = crate::fonts::cached(&crate::mermaid::cache_root()) {
+                            ctx.set_fonts(defs);
+                            self.set_status("font ready");
+                        } else {
+                            eprintln!("font download failed: {e}");
+                            self.set_status_for(
+                                format!("font download failed: {e}; using the system font"),
+                                Duration::from_secs(8),
+                            );
+                        }
+                        self.font_progress = None;
+                        done = true;
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // The worker died without a verdict: same fallback, and
+                        // no 100 ms repaint loop forever.
+                        self.font_progress = None;
+                        done = true;
+                        self.set_status(font_failure_status());
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+            }
+            if !done {
+                self.font_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A resize exposes a band egui may leave black until some later event.
+        // Record the root size and, on a change, ask for the pass that fills it.
+        size_changed_repaint(ui.ctx(), &mut self.last_view_size, ui.available_size());
+        self.jump_to_clicked_anchor(ui.ctx());
+        // Keep egui's window chrome and the mermaid renders on one theme.
+        if self.applied_theme != Some(self.theme) {
+            apply_theme(ui.ctx(), self.theme);
+            self.applied_theme = Some(self.theme);
+        }
+        // The popup owns the keyboard and the wheel while it is open; the
+        // document behind it must not scroll or react to `t`, `r`, `q`, `0`.
+        let popup_open =
+            self.diagrams.borrow().popup.is_some() || self.images.borrow().popup.is_some();
+        let (mut popup_closed_at, popup_closed_with_ctrl) = {
+            let d = self.diagrams.borrow();
+            let i = self.images.borrow();
+            let closed = match (d.popup_closed_at, i.popup_closed_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            (closed, d.popup_closed_with_ctrl || i.popup_closed_with_ctrl)
+        };
+        // Turn this frame's key presses into viewer actions.
+        let now = Instant::now();
+        let input_time = ui.input(|i| i.time);
+        // Ctrl holds one Ctrl+C decision: autorepeats arrive as bare Copy
+        // events with no repeat flag, so re-arm only after Ctrl is released.
+        self.copy_guard
+            .observe_modifiers(ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
+        // X autorepeat starts after ~660 ms, outlasting the 0.30 s guard, so
+        // keep the guard alive while the Ctrl that closed a popup is held.
+        // After release the normal 0.30 s window applies.
+        if popup_closed_with_ctrl {
+            if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                self.diagrams.borrow_mut().popup_closed_at = Some(input_time);
+                self.images.borrow_mut().popup_closed_at = Some(input_time);
+                popup_closed_at = Some(input_time);
+            } else {
+                self.diagrams.borrow_mut().popup_closed_with_ctrl = false;
+                self.images.borrow_mut().popup_closed_with_ctrl = false;
+            }
+        }
+        let suppress_quit = quit_suppressed(input_time, popup_closed_at);
+        let prompt_open = self.search.borrow().is_open();
+        // The `?` overlay owns the keyboard while it is up: Esc, `q`, `?`, Ctrl+C
+        // or a click closes it and every other key is dropped, so no stray key
+        // can scroll or quit from behind a help screen. Snapshotted before the
+        // close so the closing press is swallowed too instead of toggling the
+        // overlay back on.
+        let help_open = self.keys_help;
+        if help_open {
+            let close = ui.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || i.key_pressed(egui::Key::Questionmark)
+                    || i.key_pressed(egui::Key::Q)
+                    // Ctrl+C reaches winit as `Copy`; accept either form.
+                    || (i.key_pressed(egui::Key::C) && (i.modifiers.ctrl || i.modifiers.command))
+                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                    || i.pointer.primary_pressed()
+            });
+            if close {
+                self.keys_help = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        // Tab index overlay: its own keys, swallowed like the help screen.
+        let toc_open = self.toc.open;
+        if toc_open && !help_open {
+            self.toc_input(ui);
+        }
+        // Pointer selection runs before the scroll area so a press on text can
+        // suppress drag-panning in the same frame.
+        if !popup_open && !prompt_open && !help_open && !toc_open {
+            self.process_selection(ui);
+        }
+        // If a release/focus-loss happened while the prompt/popup blocked the
+        // pointer path, do not keep SelectArea drag-panning disabled.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            // A missed release must also stop edge auto-scroll, or the document
+            // keeps scrolling (and repainting) under whatever is open.
+            self.autoscroll = 0.0;
+            let mut s = self.search.borrow_mut();
+            if s.selection.dragging {
+                s.selection.dragging = false;
+                self.select_press = None;
+            }
+        }
+        let overlays = Overlays {
+            popup: popup_open,
+            prompt: prompt_open,
+            help: help_open,
+            toc: toc_open,
+        };
+        let acts = self.handle_keys(ui, overlays, suppress_quit, now);
+        let page_h = ui.available_height();
+        self.apply_actions(ui, acts, page_h);
+        {
+            let mut d = self.diagrams.borrow_mut();
+            d.theme = self.theme;
+            d.zoom = self.zoom;
+            d.scroll_y = self.scroll_y;
+        }
+
+        let column = self.draw_document(ui, popup_open);
+        self.draw_overlays(ui, popup_open, prompt_open, column);
     }
 }
 
