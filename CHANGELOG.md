@@ -2,10 +2,17 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
-## Unreleased
+## 0.7.5 — 2026-11-29
 
 ### Fixed
 
+- Tables laid their columns out from the html hook's available width (the scroll
+  content width) instead of the document's reading column, so a wide table
+  overflowed the page and kept widening it; they now follow the column like
+  every other block.
+- A word that mixed inline styles (`` `code`, ``) was never split when it was
+  wider than its table cell, so its text bled over the next column; over-wide
+  words now break at style boundaries too.
 - HTML entities in prose (`&amp;`, `&nbsp;`, numeric references) render as their
   characters instead of staying literal.
 - Footnote definitions stay literal text instead of being dropped or reflowed
