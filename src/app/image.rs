@@ -1346,6 +1346,35 @@ mod tests {
         }
 
         #[test]
+        fn drops_a_result_for_an_image_version_that_is_gone() {
+            let spec = ImageSpec {
+                src: "/nope/a.png".to_string(),
+                alt: String::new(),
+                title: String::new(),
+            };
+            let mut ui = ImageUi::new(HashMap::from([("abc".to_string(), spec)]));
+            let ctx = egui::Context::default();
+            let stale = image_cache_key("abc", Some(UNIX_EPOCH + Duration::from_secs(1)));
+            ui.pending.insert(stale.clone());
+            ui.result_tx
+                .send((
+                    stale.clone(),
+                    Ok(Decoded {
+                        source: Arc::new(RgbaImage::new(2, 2)),
+                        resized: None,
+                        target: [2, 2],
+                    }),
+                ))
+                .unwrap();
+            ui.poll(&ctx);
+            // The file behind this key changed (or the document reloaded): the
+            // decode is dropped instead of uploaded under a dead key.
+            assert!(ui.textures.is_empty());
+            assert!(!ui.sources.contains_key(&stale));
+            assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
         fn reload_drops_textures_and_sources() {
             let images = HashMap::from([(
                 "abc".to_string(),

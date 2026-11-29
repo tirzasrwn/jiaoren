@@ -193,6 +193,26 @@ fn download_banner(err: &DownloadError) -> String {
     }
 }
 
+/// Apply a finished first-run download to the diagram gate and say what the
+/// banner must show. Success is the only thing that opens the gate; a failure
+/// keeps it shut with the reason painted in every diagram, so a visible diagram
+/// never queues a render that retries the download.
+fn apply_download_result(
+    diagrams: &mut DiagramUi,
+    result: Result<(), DownloadError>,
+) -> Result<(), DownloadError> {
+    match result {
+        Ok(()) => {
+            diagrams.open_gate();
+            Ok(())
+        }
+        Err(err) => {
+            diagrams.downloads_failed(download_failure_reason(&err));
+            Err(err)
+        }
+    }
+}
+
 /// Short reason drawn inside a diagram that cannot render because the first-run
 /// download failed.
 fn download_failure_reason(err: &DownloadError) -> String {
@@ -925,7 +945,7 @@ impl App {
 
         let diagrams = {
             let mut diagrams = DiagramUi::new(shared, prepared.diagrams.clone(), theme);
-            diagrams.set_ready(false);
+            diagrams.hold_gate();
             Rc::new(RefCell::new(diagrams))
         };
         let tables = Rc::new(RefCell::new(TableUi::new(prepared.tables.clone())));
@@ -1240,22 +1260,17 @@ impl App {
             let had_progress = self.download_status.is_some();
             self.download_rx = None;
             self.download_status = None;
-            match result {
+            let applied = {
+                let mut diagrams = self.diagrams.borrow_mut();
+                apply_download_result(&mut diagrams, result)
+            };
+            match applied {
                 Ok(()) => {
-                    // Only a successful download opens the diagram gate.
-                    self.diagrams.borrow_mut().set_ready(true);
                     if had_progress && self.font_rx.is_none() {
                         self.set_status("downloads ready");
                     }
                 }
-                Err(err) => {
-                    // Keep diagrams gated: a visible diagram must show this
-                    // reason, not queue a render that retries the download.
-                    self.diagrams
-                        .borrow_mut()
-                        .downloads_failed(download_failure_reason(&err));
-                    self.download_error = Some(err);
-                }
+                Err(err) => self.download_error = Some(err),
             }
             ctx.request_repaint();
         }
@@ -2818,6 +2833,45 @@ mod tests {
         #[test]
         fn a_suffixed_fragment_is_not_re_slugged() {
             assert_eq!(anchor_key("same-1"), "same-1");
+        }
+    }
+
+    mod download_gate {
+        use super::super::diagram::Gate;
+        use super::super::{apply_download_result, DiagramUi, DownloadError};
+        use crate::mermaid::{Renderer, Theme};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        fn ui() -> DiagramUi {
+            let d = std::env::temp_dir().join(format!("jiaoren-dl-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            DiagramUi::new(r, HashMap::new(), Theme::Light)
+        }
+
+        #[test]
+        fn a_successful_download_opens_the_gate() {
+            let mut d = ui();
+            d.hold_gate();
+            assert!(apply_download_result(&mut d, Ok(())).is_ok());
+            assert!(matches!(d.gate, Gate::Ready));
+        }
+
+        #[test]
+        fn a_failed_download_keeps_the_gate_shut_and_names_the_cause() {
+            let mut d = ui();
+            let err =
+                apply_download_result(&mut d, Err(DownloadError::MermaidJs("timeout".to_string())))
+                    .unwrap_err();
+            // The gate stays shut and the diagram text names mermaid.js, not
+            // Chromium; the caller gets the same failure for the banner.
+            assert!(matches!(&d.gate, Gate::Failed(msg) if msg.contains("mermaid.js")));
+            assert!(matches!(err, DownloadError::MermaidJs(_)));
         }
     }
 

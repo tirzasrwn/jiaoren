@@ -135,13 +135,21 @@ pub(crate) struct DiagramUi {
     /// Set when `popup` was opened this frame, so the opening click is not also
     /// read as a click on the dimmed background that would close it again.
     popup_fresh: bool,
-    /// False while the first-run Chromium/mermaid downloads run in the
-    /// background; diagrams show a placeholder instead of caching a
-    /// "chromium missing" failure that would outlive the install.
-    ready: bool,
-    /// Why the first-run download failed, while the gate is shut: every
-    /// diagram shows this contained error instead of retrying the download.
-    downloads_failed: Option<String>,
+    /// First-run download gate: diagrams are held until Chromium and
+    /// mermaid.js are installed, and a failed download shows its reason instead
+    /// of caching a "chromium missing" failure that would outlive the install.
+    pub(crate) gate: Gate,
+}
+
+/// Whether diagram work may run yet. One variant at a time, so "ready with a
+/// failure reason" cannot be represented.
+pub(crate) enum Gate {
+    /// Chromium/mermaid.js are still downloading: draw the "preparing" box.
+    Preparing,
+    /// The download failed: every diagram shows this reason and queues nothing.
+    Failed(String),
+    /// Downloads finished: diagrams may render.
+    Ready,
 }
 
 impl DiagramUi {
@@ -174,8 +182,7 @@ impl DiagramUi {
             popup_closed_at: None,
             popup_closed_with_ctrl: false,
             popup_fresh: false,
-            ready: true,
-            downloads_failed: None,
+            gate: Gate::Ready,
         }
     }
 
@@ -217,33 +224,38 @@ impl DiagramUi {
         self.viewport_h = viewport_h;
     }
 
-    /// Draw a diagram inline, with the same vertical breathing room as a table
-    /// above and below. The popup draws its image directly and skips this pad.
-    /// Gate diagram work until first-run downloads finish.
-    pub(crate) fn set_ready(&mut self, ready: bool) {
-        self.ready = ready;
-        if ready {
-            // A worker may have raced the gate; retry cleanly.
-            self.failures.clear();
-            self.downloads_failed = None;
-        }
+    /// Hold diagram work until the first-run downloads finish.
+    pub(crate) fn hold_gate(&mut self) {
+        self.gate = Gate::Preparing;
+    }
+
+    /// Open the gate after a successful first-run download. A worker may have
+    /// raced the gate, so any failure recorded meanwhile is dropped.
+    pub(crate) fn open_gate(&mut self) {
+        self.gate = Gate::Ready;
+        self.failures.clear();
     }
 
     /// The first-run download failed: keep the gate shut and show `message` on
     /// every diagram. Opening it would make each visible diagram queue a render
     /// and retry the download, blocking one after another.
     pub(crate) fn downloads_failed(&mut self, message: String) {
-        self.ready = false;
-        self.downloads_failed = Some(message);
+        self.gate = Gate::Failed(message);
     }
 
+    /// Draw a diagram inline, with the same vertical breathing room as a table
+    /// above and below. The popup draws its image directly and skips this pad.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, id: &str) {
-        if !self.ready {
-            match &self.downloads_failed {
-                Some(msg) => self.draw_error(ui, id, msg),
-                None => self.draw_preparing(ui),
+        match &self.gate {
+            Gate::Ready => {}
+            Gate::Failed(msg) => {
+                self.draw_error(ui, id, msg);
+                return;
             }
-            return;
+            Gate::Preparing => {
+                self.draw_preparing(ui);
+                return;
+            }
         }
         let pad = table_pad(ui.text_style_height(&egui::TextStyle::Body));
         // The html hook runs in a wrapping left-to-right layout, where a bare
@@ -331,12 +343,21 @@ impl DiagramUi {
                     }
                 }
                 WorkerMsg::Raster(key, Ok(image)) => {
+                    if !self.sources.contains_key(&key.0) {
+                        // The document changed while this raster was queued:
+                        // uploading it would keep a dead texture alive for the
+                        // rest of the session (nothing prunes other ids).
+                        continue;
+                    }
                     // Only the UI thread ever creates a texture.
                     let name = format!("jiaoren-raster-{}-{}-{}-{}", key.0, key.1, key.2, key.3);
                     let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
                     self.rasters.insert(key, Raster::Ready(handle));
                 }
                 WorkerMsg::Raster(key, Err(msg)) => {
+                    if !self.sources.contains_key(&key.0) {
+                        continue;
+                    }
                     self.rasters.insert(key, Raster::Failed(msg));
                 }
             }
@@ -868,20 +889,37 @@ mod tests {
                 validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
-            ui.set_ready(false);
+            ui.hold_gate();
             ui.downloads_failed("chromium not available".into());
             // A failed download must not open the gate: every visible diagram
             // shows the contained error instead of queueing a render.
-            assert!(!ui.ready);
-            assert_eq!(
-                ui.downloads_failed.as_deref(),
-                Some("chromium not available")
-            );
+            assert!(matches!(
+                &ui.gate,
+                Gate::Failed(msg) if msg == "chromium not available"
+            ));
             assert!(lock(&ui.queue).is_empty());
             // A successful download still opens it and clears the reason.
-            ui.set_ready(true);
-            assert!(ui.ready);
-            assert_eq!(ui.downloads_failed, None);
+            ui.open_gate();
+            assert!(matches!(ui.gate, Gate::Ready));
+        }
+
+        #[test]
+        fn holding_the_gate_clears_a_previous_failure_reason() {
+            let d = std::env::temp_dir().join(format!("jiaoren-gate2-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, HashMap::new(), Theme::Light);
+            ui.downloads_failed("chromium not available".into());
+            ui.hold_gate();
+            // The three states are exclusive: a retry cannot leave the old
+            // reason on screen while the gate is "preparing".
+            assert!(matches!(ui.gate, Gate::Preparing));
+            ui.open_gate();
+            assert!(matches!(ui.gate, Gate::Ready));
         }
 
         #[test]
@@ -1056,6 +1094,31 @@ mod tests {
             }
             assert_eq!(ui.active_workers, 0);
             let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn drops_a_raster_for_a_diagram_the_document_no_longer_has() {
+            let d = std::env::temp_dir().join(format!("jiaoren-stale-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, sources(), Theme::Light);
+            let ctx = egui::Context::default();
+            let key = raster_key("gone", Theme::Light, 1, ctx.pixels_per_point());
+            ui.result_tx
+                .send(WorkerMsg::Raster(
+                    key.clone(),
+                    Ok(egui::ColorImage::filled([2, 2], egui::Color32::RED)),
+                ))
+                .unwrap();
+            ui.poll(&ctx);
+            // The id is not in this document's sources: the texture must not be
+            // uploaded, because nothing prunes textures for other ids.
+            assert!(!ui.rasters.contains_key(&key));
+            assert_eq!(ui.active_workers, 0);
         }
 
         #[test]
