@@ -525,11 +525,16 @@ impl Renderer {
             return Err(RenderError::MermaidJs(msg));
         }
 
-        let chromium = self
-            .chromium
-            .clone()
-            .or_else(|| find_chromium(&self.cache_dir))
-            .ok_or(RenderError::ChromiumMissing)?;
+        // Borrow the discovered browser instead of copying the path: detection
+        // runs only when nothing has been found yet.
+        let discovered;
+        let chromium: &Path = match self.chromium.as_deref() {
+            Some(found) => found,
+            None => {
+                discovered = find_chromium(&self.cache_dir).ok_or(RenderError::ChromiumMissing)?;
+                &discovered
+            }
+        };
 
         self.ensure_mermaid_js()?;
 
@@ -542,7 +547,7 @@ impl Renderer {
         let page = build_html(&self.mermaid_js, &source, theme);
         fs::write(&html, &page).map_err(|e| RenderError::HtmlWrite(e.to_string()))?;
 
-        let out = self.run_chromium(&chromium, &html);
+        let out = self.run_chromium(chromium, &html);
         // Drop the scratch page on every path, including a timeout or spawn
         // failure, so the cache is not littered until the next prune.
         let _ = fs::remove_file(&html);
@@ -1338,33 +1343,63 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        #[test]
-        fn render_error_messages_are_unchanged() {
-            assert_eq!(
-                RenderError::ChromiumMissing.to_string(),
-                "chromium not found; set JIAOREN_CHROMIUM"
-            );
-            assert_eq!(
-                RenderError::MermaidJs("ERR:oops".into()).to_string(),
-                "ERR:oops"
-            );
-            assert_eq!(
-                RenderError::Spawn("/x/chromium: nope".into()).to_string(),
-                "spawn chromium /x/chromium: nope"
-            );
-            assert_eq!(
-                RenderError::Cache("/x is not a directory".into()).to_string(),
-                "/x is not a directory"
-            );
-            assert_eq!(
-                RenderError::HtmlWrite("e".into()).to_string(),
-                "write html: e"
-            );
-            assert_eq!(
-                RenderError::NoSvg.to_string(),
-                "no <svg> in chromium output"
-            );
-            assert_eq!(RenderError::Raster("e".into()).to_string(), "write svg: e");
+        /// One assertion per variant, so a changed message names the variant
+        /// that changed instead of failing a seven-way block (ch5 §5.1).
+        mod error_display {
+            use crate::mermaid::RenderError;
+
+            #[test]
+            fn chromium_missing_names_the_override_variable() {
+                assert_eq!(
+                    RenderError::ChromiumMissing.to_string(),
+                    "chromium not found; set JIAOREN_CHROMIUM"
+                );
+            }
+
+            #[test]
+            fn mermaid_text_is_passed_through_verbatim() {
+                assert_eq!(
+                    RenderError::MermaidJs("ERR:oops".into()).to_string(),
+                    "ERR:oops"
+                );
+            }
+
+            #[test]
+            fn spawn_error_names_the_binary() {
+                assert_eq!(
+                    RenderError::Spawn("/x/chromium: nope".into()).to_string(),
+                    "spawn chromium /x/chromium: nope"
+                );
+            }
+
+            #[test]
+            fn cache_error_keeps_the_reason() {
+                assert_eq!(
+                    RenderError::Cache("/x is not a directory".into()).to_string(),
+                    "/x is not a directory"
+                );
+            }
+
+            #[test]
+            fn html_write_error_names_the_step() {
+                assert_eq!(
+                    RenderError::HtmlWrite("e".into()).to_string(),
+                    "write html: e"
+                );
+            }
+
+            #[test]
+            fn missing_svg_is_reported_as_such() {
+                assert_eq!(
+                    RenderError::NoSvg.to_string(),
+                    "no <svg> in chromium output"
+                );
+            }
+
+            #[test]
+            fn svg_write_error_names_the_step() {
+                assert_eq!(RenderError::Raster("e".into()).to_string(), "write svg: e");
+            }
         }
 
         #[test]

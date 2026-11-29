@@ -130,7 +130,8 @@ impl CodeUi {
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, id: &str, search: &mut SearchUi) {
-        // Clone so the spec outlives the immutable borrow of `self`.
+        // The spec is borrowed for the frame; every write below touches another
+        // field of `self`, so no copy of the block text is needed.
         let Some(spec) = self.specs.get(id) else {
             return; // unknown id: draw nothing, never panic
         };
@@ -346,11 +347,9 @@ pub(crate) fn wrap_line(
     let total = line.chars().count();
     let mut rows = Vec::new();
     let mut start = 0usize; // char index of the current row
-                            // Add per-char advances instead of re-laying out every growing prefix:
-                            // the old loop was O(n^2) layout work per line, and the performance audit
-                            // showed it dominating a large document. Per-char widths are cached by the
-                            // font atlas, so this is O(n) cheap lookups. A tab counts as four cells;
-                            // ligatures make the real row narrower, never wider.
+                            // Per-char advances instead of laying out every growing prefix: the font
+                            // atlas caches each glyph, so this is one cheap lookup per char. A tab
+                            // counts as four cells; ligatures make the real row narrower, never wider.
     let cell = measure("M");
     let mut row_w = 0.0f32;
     for (index, (_, c)) in line.char_indices().enumerate() {

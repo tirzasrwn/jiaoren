@@ -938,7 +938,7 @@ impl App {
                     let renderer = Renderer {
                         chromium: Some(path),
                         mermaid_js: download_js,
-                        cache_dir: download_cache.clone(),
+                        cache_dir: download_cache,
                         validated: std::sync::OnceLock::new(),
                     };
                     renderer
@@ -948,10 +948,11 @@ impl App {
             let _ = download_tx.send(DownloadMsg::Done(result));
             download_ctx.request_repaint();
         });
+        // `renderer` is dead after this: move its fields instead of cloning them.
         let shared = Arc::new(Renderer {
-            chromium: renderer.chromium.clone(),
-            mermaid_js: renderer.mermaid_js.clone(),
-            cache_dir: renderer.cache_dir.clone(),
+            chromium: renderer.chromium,
+            mermaid_js: renderer.mermaid_js,
+            cache_dir: renderer.cache_dir,
             validated: std::sync::OnceLock::new(),
         });
 

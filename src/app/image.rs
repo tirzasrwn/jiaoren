@@ -1429,7 +1429,7 @@ mod tests {
             let mut ui = ImageUi::new(HashMap::new());
             ui.sources
                 .insert(old.clone(), Arc::new(RgbaImage::new(2, 2)));
-            ui.failures.insert(old.clone(), "old".to_string());
+            ui.failures.insert(old, "old".to_string());
             ui.evict_other_versions(&new);
             assert!(ui.sources.is_empty());
             assert!(ui.failures.is_empty());
