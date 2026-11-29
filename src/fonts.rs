@@ -570,20 +570,22 @@ mod tests {
 
         #[test]
         fn placeholder_defs_pass_the_fallback_dirs_to_the_builder() {
-            // The host gate: only a machine that ships a Noto face can tell the
-            // `FALLBACK_DIRS` call site from an empty list. On a host with no
-            // fallback face both results are equal and there is nothing to assert.
-            let with = placeholder_defs();
-            let without = placeholder_defs_from(&[]);
-            assert!(!FALLBACK_DIRS.is_empty());
-            if with.families == without.families {
+            // Compute the fallback list straight from FALLBACK_DIRS, so a call
+            // site that passes an empty list cannot satisfy the assertion: the
+            // host gate is "this machine ships a fallback face", not "the two
+            // results happen to match" (review F-05).
+            let mut probe = egui::FontDefinitions::default();
+            let expected = add_fallbacks(&mut probe, FALLBACK_DIRS);
+            if expected.is_empty() {
                 return;
             }
-            assert_eq!(
-                with.families,
-                placeholder_defs_from(FALLBACK_DIRS).families,
-                "placeholder_defs() must build from FALLBACK_DIRS"
-            );
+            let defs = placeholder_defs();
+            for name in &expected {
+                assert!(
+                    defs.font_data.contains_key(name),
+                    "{name} missing: placeholder_defs() must build from FALLBACK_DIRS"
+                );
+            }
         }
 
         #[test]
