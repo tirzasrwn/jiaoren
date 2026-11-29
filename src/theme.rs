@@ -171,15 +171,35 @@ static MERMAID_VARS: LazyLock<[String; 2]> =
     LazyLock::new(|| [mermaid_vars(&LATTE), mermaid_vars(&MACCHIATO)]);
 
 fn mermaid_vars(p: &Palette) -> String {
-    let h = |c: Rgb| c.to_hex();
-    format!(
-        "background:\"{}\",primaryColor:\"{}\",primaryTextColor:\"{}\",primaryBorderColor:\"{}\",lineColor:\"{}\",secondaryColor:\"{}\",tertiaryColor:\"{}\",textColor:\"{}\",mainBkg:\"{}\",nodeBorder:\"{}\",clusterBkg:\"{}\",clusterBorder:\"{}\",titleColor:\"{}\",edgeLabelBackground:\"{}\",actorBkg:\"{}\",actorBorder:\"{}\",actorTextColor:\"{}\",signalColor:\"{}\",signalTextColor:\"{}\",labelBoxBkgColor:\"{}\",labelBoxBorderColor:\"{}\",noteBkgColor:\"{}\",noteTextColor:\"{}\",noteBorderColor:\"{}\",sequenceNumberColor:\"{}\"",
-        h(p.base), h(p.surface0), h(p.text), h(p.overlay1), h(p.overlay2),
-        h(p.mantle), h(p.crust), h(p.text), h(p.surface0), h(p.overlay1),
-        h(p.mantle), h(p.surface1), h(p.text), h(p.base), h(p.surface0),
-        h(p.overlay1), h(p.text), h(p.text), h(p.text), h(p.surface0),
-        h(p.overlay1), h(p.yellow), h(p.base), h(p.yellow), h(p.base),
-    )
+    [
+        ("background", p.base),
+        ("primaryColor", p.surface0),
+        ("primaryTextColor", p.text),
+        ("primaryBorderColor", p.overlay1),
+        ("lineColor", p.overlay2),
+        ("secondaryColor", p.mantle),
+        ("tertiaryColor", p.crust),
+        ("textColor", p.text),
+        ("mainBkg", p.surface0),
+        ("nodeBorder", p.overlay1),
+        ("clusterBkg", p.mantle),
+        ("clusterBorder", p.surface1),
+        ("titleColor", p.text),
+        ("edgeLabelBackground", p.base),
+        ("actorBkg", p.surface0),
+        ("actorBorder", p.overlay1),
+        ("actorTextColor", p.text),
+        ("signalColor", p.text),
+        ("signalTextColor", p.text),
+        ("labelBoxBkgColor", p.surface0),
+        ("labelBoxBorderColor", p.overlay1),
+        ("noteBkgColor", p.yellow),
+        ("noteTextColor", p.base),
+        ("noteBorderColor", p.yellow),
+        ("sequenceNumberColor", p.base),
+    ]
+    .map(|(key, colour)| format!("{key}:\"{}\"", colour.to_hex()))
+    .join(",")
 }
 
 /// Mermaid `themeVariables` fragment (without outer braces) for `theme`.
@@ -269,6 +289,49 @@ mod tests {
             assert!(d.contains(&palette(Theme::Dark).base.to_hex()));
             assert!(d.contains(&palette(Theme::Dark).text.to_hex()));
             assert_ne!(l, d);
+        }
+
+        #[test]
+        fn mermaid_variables_map_every_key_to_its_palette_role() {
+            let p = palette(Theme::Light);
+            let expected: Vec<(String, String)> = [
+                ("background", p.base),
+                ("primaryColor", p.surface0),
+                ("primaryTextColor", p.text),
+                ("primaryBorderColor", p.overlay1),
+                ("lineColor", p.overlay2),
+                ("secondaryColor", p.mantle),
+                ("tertiaryColor", p.crust),
+                ("textColor", p.text),
+                ("mainBkg", p.surface0),
+                ("nodeBorder", p.overlay1),
+                ("clusterBkg", p.mantle),
+                ("clusterBorder", p.surface1),
+                ("titleColor", p.text),
+                ("edgeLabelBackground", p.base),
+                ("actorBkg", p.surface0),
+                ("actorBorder", p.overlay1),
+                ("actorTextColor", p.text),
+                ("signalColor", p.text),
+                ("signalTextColor", p.text),
+                ("labelBoxBkgColor", p.surface0),
+                ("labelBoxBorderColor", p.overlay1),
+                ("noteBkgColor", p.yellow),
+                ("noteTextColor", p.base),
+                ("noteBorderColor", p.yellow),
+                ("sequenceNumberColor", p.base),
+            ]
+            .iter()
+            .map(|(key, colour)| ((*key).to_string(), colour.to_hex()))
+            .collect();
+            let actual: Vec<(String, String)> = mermaid_variables(Theme::Light)
+                .split(',')
+                .map(|pair| {
+                    let (key, value) = pair.split_once(':').expect("key:value pair");
+                    (key.to_string(), value.trim_matches('"').to_string())
+                })
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 }

@@ -35,3 +35,7 @@ lto = "thin"
 [lints.clippy]
 all = { level = "deny", priority = 10 }
 perf = { level = "deny", priority = 9 }
+redundant_clone = { level = "deny", priority = 9 }
+needless_collect = { level = "deny", priority = 9 }
+missing_errors_doc = { level = "deny", priority = 8 }
+must_use_candidate = { level = "deny", priority = 8 }

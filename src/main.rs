@@ -86,13 +86,14 @@ Keys: jr --keys, or press ? in the viewer."
 );
 
 /// One-line-per-component version output for `jr --version`.
+#[must_use]
 pub fn version_text() -> String {
     // The managed build is the default; an explicit JIAOREN_CHROMIUM override
     // is what actually runs, so report the override as well.
-    let chromium = match std::env::var("JIAOREN_CHROMIUM") {
-        Ok(path) => format!("{} (override: {path})", mermaid::MANAGED_VERSION),
-        Err(_) => format!("{} (managed)", mermaid::MANAGED_VERSION),
-    };
+    let chromium = std::env::var("JIAOREN_CHROMIUM").map_or_else(
+        |_| format!("{} (managed)", mermaid::MANAGED_VERSION),
+        |path| format!("{} (override: {path})", mermaid::MANAGED_VERSION),
+    );
     format!(
         "{} {}\nmermaid {}\nchromium {}\nfont {}",
         env!("CARGO_PKG_NAME"),
@@ -104,8 +105,12 @@ pub fn version_text() -> String {
 }
 
 /// Parse the command line. `--help` and `--version` win over other arguments.
-/// Any usage error returns the message the caller prints before exiting with
-/// status 2.
+///
+/// # Errors
+///
+/// Returns the usage message the caller prints before exiting with status 2
+/// when the arguments name no file, name two files, or combine a mode flag
+/// (`--keys`, `--clean-cache`) with anything it does not accept.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return Ok(Command::Help);
@@ -143,10 +148,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             }
         }
     }
-    match path {
-        Some(path) => Ok(Command::Run(Options { path, dark })),
-        None => Err(USAGE.to_string()),
-    }
+    let Some(path) = path else {
+        return Err(USAGE.to_string());
+    };
+    Ok(Command::Run(Options { path, dark }))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -234,25 +239,52 @@ mod tests {
         }
 
         #[test]
-        fn clean_cache_flag_parses_with_optional_all() {
+        fn clean_cache_flag_parses() {
             assert_eq!(
                 parse_args(&a(&["--clean-cache"])).unwrap(),
                 Command::CleanCache { all: false }
             );
+        }
+
+        #[test]
+        fn clean_cache_accepts_all() {
             assert_eq!(
                 parse_args(&a(&["--clean-cache", "--all"])).unwrap(),
                 Command::CleanCache { all: true }
             );
+        }
+
+        #[test]
+        fn clean_cache_rejects_a_file() {
             assert!(parse_args(&a(&["--clean-cache", "doc.md"])).is_err());
+        }
+
+        #[test]
+        fn all_without_clean_cache_is_an_error() {
             assert!(parse_args(&a(&["--all"])).is_err());
         }
 
         #[test]
-        fn version_text_names_mermaid_and_chromium() {
+        fn version_text_names_the_package() {
             let text = version_text();
             assert!(text.contains(&format!("jiaoren {}", env!("CARGO_PKG_VERSION"))));
+        }
+
+        #[test]
+        fn version_text_names_mermaid() {
+            let text = version_text();
             assert!(text.contains(&format!("mermaid {}", crate::mermaid::MERMAID_VERSION)));
+        }
+
+        #[test]
+        fn version_text_names_chromium() {
+            let text = version_text();
             assert!(text.contains(&format!("chromium {}", crate::mermaid::MANAGED_VERSION)));
+        }
+
+        #[test]
+        fn version_text_says_where_chromium_came_from() {
+            let text = version_text();
             assert!(text.contains("(managed)") || text.contains("(override:"));
         }
 
@@ -281,21 +313,28 @@ mod tests {
         }
 
         #[test]
-        fn keys_flag_returns_keys_and_takes_nothing_else() {
+        fn keys_flag_returns_keys() {
             assert_eq!(parse_args(&a(&["--keys"])).unwrap(), Command::Keys);
+        }
+
+        #[test]
+        fn keys_rejects_another_argument() {
             assert!(parse_args(&a(&["--keys", "doc.md"])).is_err());
-            assert!(KEYS_HELP.lines().any(|l| l.starts_with("q")));
+        }
+
+        #[test]
+        fn keys_help_documents_quit() {
+            assert!(KEYS_HELP.lines().any(|line| line.starts_with('q')));
+        }
+
+        #[test]
+        fn help_names_the_keys_flag() {
             assert!(HELP.contains("--keys"));
         }
 
         #[test]
         fn short_version_returns_version() {
             assert_eq!(parse_args(&a(&["-V"])).unwrap(), Command::Version);
-        }
-
-        #[test]
-        fn help_wins_over_missing_file() {
-            assert_eq!(parse_args(&a(&["--help"])).unwrap(), Command::Help);
         }
 
         #[test]

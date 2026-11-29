@@ -1,5 +1,6 @@
-//! Locate, cache and install the FiraCode Nerd Font faces used by the window.
+//! Locate, cache and install the `FiraCode` Nerd Font faces used by the window.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,10 +23,14 @@ const BOLD_SHA256: &str = "594a51c86afb58c1160df286e45dc551eeeba4d5f0e6edb1c304f
 /// Hard cap for one font download (the pinned faces are about 2.5 MB each).
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Where the pinned FiraCode faces live in the nerd-fonts repository.
+/// Where the pinned `FiraCode` faces live in the `nerd-fonts` repository.
 fn font_base() -> String {
     format!("https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v{FONT_VERSION}/patched-fonts/FiraCode")
 }
+
+/// Shortest file that can carry a font header; anything smaller is a proxy
+/// error page or a truncated transfer.
+const MIN_FACE_BYTES: u64 = 10_000;
 
 /// Explicit font directory; skips the download entirely.
 pub const OVERRIDE_ENV: &str = "JIAOREN_FONT_DIR";
@@ -38,7 +43,7 @@ const BOLD: &str = "FiraCodeNerdFont-Bold";
 /// is only used for missing glyphs, so bold text needs its own family.
 pub const BOLD_FAMILY: &str = "FiraCode Bold";
 
-/// System fallbacks for scripts FiraCode lacks (CJK, Arabic, Hebrew); missing
+/// System fallbacks for scripts `FiraCode` lacks (CJK, Arabic, Hebrew); missing
 /// files just keep the egui defaults. These are Regular faces only, matching
 /// the CJK/Arabic precedent: bold runs reuse them, so Hebrew bold is not a
 /// separate weight.
@@ -209,30 +214,41 @@ fn is_font(bytes: &[u8]) -> bool {
     [&[0u8, 1, 0, 0][..], b"OTTO", b"true", b"ttcf"].contains(&magic)
 }
 
-/// Validate `bytes` and atomically move them to `dest` via a temp file.
-fn store_face(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < 10_000 || !is_font(bytes) {
-        return Err("not a font".to_string());
+/// Whether `bytes` is long enough and shaped like a font file.
+fn is_face(bytes: &[u8]) -> bool {
+    bytes.len() as u64 >= MIN_FACE_BYTES && is_font(bytes)
+}
+
+/// Atomically install the downloaded file `tmp` as `dest` once it looks like a
+/// font. The transfer already sits in `dir`, so the rename is the only copy
+/// needed; a rejected file is deleted so it cannot be read later.
+fn install_face(dir: &Path, tmp: &Path, dest: &Path) -> Result<(), String> {
+    let reject = |msg: String| {
+        let _ = std::fs::remove_file(tmp);
+        Err(msg)
+    };
+    let len = match std::fs::metadata(tmp) {
+        Ok(meta) => meta.len(),
+        Err(e) => return reject(format!("stat {}: {e}", tmp.display())),
+    };
+    if len < MIN_FACE_BYTES {
+        return reject(format!("{}: not a font ({len} bytes)", dest.display()));
     }
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("bad font file name")?;
-    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {e}", tmp.display()));
+    let mut header = [0u8; 4];
+    if let Err(e) = std::fs::File::open(tmp).and_then(|mut file| file.read_exact(&mut header)) {
+        return reject(format!("read {}: {e}", tmp.display()));
     }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", dest.display()));
+    if !is_font(&header) {
+        return reject(format!("{}: not a font", dest.display()));
+    }
+    if let Err(e) = std::fs::rename(tmp, dest) {
+        return reject(format!("rename {}: {e}", dest.display()));
     }
     store::record_artifact(CacheKind::Font, FONT_VERSION, "", dir);
     Ok(())
 }
 
-/// Download one face with `curl`, verify its pinned hash, then atomically
-/// install it.
+/// Download one face with `curl`, verify its pinned hash, then install it.
 fn download_face(
     url: &str,
     dir: &Path,
@@ -242,16 +258,12 @@ fn download_face(
 ) -> Result<(), String> {
     let dest = dir.join(name);
     let tmp = dir.join(format!("{name}.dl-{}", std::process::id()));
-    if let Err(e) = crate::download::curl(url, &tmp, 120, MAX_FONT_BYTES, &mut |pct| progress(pct))
-    {
+    if let Err(e) = crate::download::curl(url, &tmp, 120, MAX_FONT_BYTES, progress) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     crate::download::verify_sha256(&tmp, expected_sha256, name)?;
-    let read = std::fs::read(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let bytes = read.map_err(|e| format!("read download: {e}"))?;
-    store_face(dir, &dest, &bytes)
+    install_face(dir, &tmp, &dest)
 }
 
 /// Build [`egui::FontDefinitions`] from already-read face bytes.
@@ -313,7 +325,7 @@ fn defs_from_faces(regular: Vec<u8>, bold: Option<Vec<u8>>) -> egui::FontDefinit
 }
 
 /// Build [`egui::FontDefinitions`] from the Regular (and, if present, Bold)
-/// faces in `dir`. FiraCode becomes the primary for both `Proportional` and
+/// faces in `dir`. `FiraCode` becomes the primary for both `Proportional` and
 /// `Monospace`; the built-in egui fonts stay as fallbacks. `None` when the
 /// Regular face is missing or unreadable.
 pub fn load_from_dir(dir: &Path) -> Option<egui::FontDefinitions> {
@@ -326,11 +338,11 @@ pub fn load_from_dir(dir: &Path) -> Option<egui::FontDefinitions> {
 /// and a corrupt cached file must fall through to the next source instead.
 fn read_face(path: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok()?;
-    (bytes.len() >= 10_000 && is_font(&bytes)).then_some(bytes)
+    is_face(&bytes).then_some(bytes)
 }
 
 /// Definitions that always bind the bold family, for the first run before a
-/// FiraCode face exists: the bold family lists egui's default proportional
+/// `FiraCode` face exists: the bold family lists egui's default proportional
 /// fonts, so a `**strong**` run renders instead of panicking.
 pub fn placeholder_defs() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
@@ -377,25 +389,99 @@ mod tests {
     mod fonts {
         use super::super::*;
 
-        #[test]
-        #[ignore = "needs local FiraCode Nerd Font + Noto CJK/Arabic installed"]
-        fn finds_the_regular_face_on_this_machine() {
-            let defs = fallback().expect("FiraCode Nerd Font is installed under ~/.fonts");
-            assert!(defs.font_data.keys().any(|k| k.contains("FiraCode")));
-            assert_eq!(
-                defs.families[&egui::FontFamily::Proportional]
-                    .first()
-                    .unwrap(),
-                "FiraCodeNerdFont-Regular"
-            );
-            assert_eq!(
-                defs.families[&egui::FontFamily::Monospace].first().unwrap(),
-                "FiraCodeNerdFont-Regular"
-            );
+        /// Serializes `HOME`, `XDG_DATA_HOME` and `JIAOREN_FONT_DIR` overrides
+        /// between the tests that look for a font.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// An environment variable override, restored on drop.
+        struct EnvVar(&'static str, Option<std::ffi::OsString>);
+
+        impl EnvVar {
+            fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let saved = std::env::var_os(name);
+                std::env::set_var(name, value);
+                Self(name, saved)
+            }
+
+            fn unset(name: &'static str) -> Self {
+                let saved = std::env::var_os(name);
+                std::env::remove_var(name);
+                Self(name, saved)
+            }
+        }
+
+        impl Drop for EnvVar {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "jiaoren-fonts-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// Bytes that satisfy [`is_face`] without being a real font: the font
+        /// loader only wraps the bytes, it never parses them.
+        fn fake_face() -> Vec<u8> {
+            let mut bytes = vec![0u8, 1, 0, 0];
+            bytes.resize(10_000, 0);
+            bytes
+        }
+
+        /// A throwaway home directory with the named faces under `.fonts`.
+        fn fake_home(tag: &str, faces: &[&str]) -> PathBuf {
+            let home = temp_dir(tag);
+            let fonts = home.join(".fonts");
+            std::fs::create_dir_all(&fonts).unwrap();
+            for name in faces {
+                std::fs::write(fonts.join(face(name)), fake_face()).unwrap();
+            }
+            home
         }
 
         #[test]
-        #[ignore = "needs local FiraCode Nerd Font + Noto CJK/Arabic installed"]
+        fn system_finds_the_regular_face_under_home_fonts() {
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let home = fake_home("home", &[REGULAR]);
+            let _home = EnvVar::set("HOME", &home);
+            let _xdg = EnvVar::unset("XDG_DATA_HOME");
+            let _override = EnvVar::unset(OVERRIDE_ENV);
+            let defs = fallback().expect("synthetic face under $HOME/.fonts");
+            assert_eq!(defs.families[&egui::FontFamily::Proportional][0], REGULAR);
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
+        fn version_line_reports_the_managed_cache() {
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = temp_dir("version-cache");
+            let dir = cache_dir(&root);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(face(REGULAR)), fake_face()).unwrap();
+            let _override = EnvVar::unset(OVERRIDE_ENV);
+            assert_eq!(version_line(&root), format!("{FONT_VERSION} (cache)"));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[ignore = "needs the Noto CJK/Arabic faces in /usr/share/fonts"]
         fn fallbacks_cover_cjk_and_arabic() {
             let defs = fallback().expect("font installed");
             let proportional = &defs.families[&egui::FontFamily::Proportional];
@@ -410,7 +496,7 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "needs local FiraCode Nerd Font + Noto Sans Hebrew installed"]
+        #[ignore = "needs the Noto Sans Hebrew face in /usr/share/fonts"]
         fn fallbacks_cover_hebrew() {
             let defs = fallback().expect("font installed");
             // Hebrew must sit after the Latin face, or egui would render Latin
@@ -446,14 +532,18 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "needs local FiraCode Nerd Font + Noto CJK/Arabic installed"]
         fn bold_face_has_its_own_family_after_regular() {
-            let defs = fallback().expect("font installed");
-            let mono = &defs.families[&egui::FontFamily::Monospace];
-            assert_eq!(mono[0], "FiraCodeNerdFont-Regular");
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let home = fake_home("bold", &[REGULAR, BOLD]);
+            let _home = EnvVar::set("HOME", &home);
+            let _xdg = EnvVar::unset("XDG_DATA_HOME");
+            let _override = EnvVar::unset(OVERRIDE_ENV);
+            let defs = fallback().expect("synthetic faces under $HOME/.fonts");
             let bold = &defs.families[&egui::FontFamily::Name(BOLD_FAMILY.into())];
-            assert_eq!(bold[0], "FiraCodeNerdFont-Bold");
-            assert_eq!(bold[1], "FiraCodeNerdFont-Regular");
+            assert_eq!((bold[0].as_str(), bold[1].as_str()), (BOLD, REGULAR));
+            let _ = std::fs::remove_dir_all(&home);
         }
 
         #[test]
@@ -472,17 +562,36 @@ mod tests {
         }
 
         #[test]
-        fn store_face_rejects_short_or_non_font_bytes() {
-            let dir = std::env::temp_dir().join(format!("jiaoren-face-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+        fn install_face_rejects_a_short_file() {
+            let dir = temp_dir("face-short");
+            let tmp = dir.join("face.dl");
+            std::fs::write(&tmp, b"<html>nope</html>").unwrap();
             let dest = dir.join("face.ttf");
-            assert!(store_face(&dir, &dest, b"<html>nope</html>").is_err());
+            assert!(install_face(&dir, &tmp, &dest).is_err());
             assert!(!dest.exists());
-            let mut good = vec![0u8, 1, 0, 0];
-            good.resize(10_000, 0);
-            store_face(&dir, &dest, &good).unwrap();
-            assert_eq!(std::fs::read(&dest).unwrap(), good);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn install_face_rejects_a_non_font_header() {
+            let dir = temp_dir("face-bad-header");
+            let tmp = dir.join("face.dl");
+            std::fs::write(&tmp, vec![0xffu8; 10_000]).unwrap();
+            let dest = dir.join("face.ttf");
+            assert!(install_face(&dir, &tmp, &dest).is_err());
+            assert!(!dest.exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn install_face_moves_a_valid_face_into_place() {
+            let dir = temp_dir("face-ok");
+            let tmp = dir.join("face.dl");
+            let bytes = fake_face();
+            std::fs::write(&tmp, &bytes).unwrap();
+            let dest = dir.join("face.ttf");
+            install_face(&dir, &tmp, &dest).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -502,9 +611,7 @@ mod tests {
 
         #[test]
         fn load_from_dir_rejects_a_corrupt_face() {
-            let dir = std::env::temp_dir().join(format!("jiaoren-bad-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = temp_dir("bad");
             std::fs::write(dir.join(face(REGULAR)), b"<html>proxy error</html>").unwrap();
             assert!(load_from_dir(&dir).is_none());
             let _ = std::fs::remove_dir_all(&dir);
@@ -512,8 +619,7 @@ mod tests {
 
         #[test]
         fn prune_keeps_only_the_pinned_version() {
-            let root = std::env::temp_dir().join(format!("jiaoren-prune-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+            let root = temp_dir("prune");
             let keep = cache_dir(&root);
             let old = root.join("fonts").join("3.3.0");
             std::fs::create_dir_all(&keep).unwrap();
