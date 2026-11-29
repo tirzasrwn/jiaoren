@@ -75,6 +75,112 @@ pub(crate) fn catch_worker<T>(label: &'static str, f: impl FnOnce() -> T) -> Res
         .map_err(|_| format!("{label} panicked"))
 }
 
+/// Install the best FiraCode available (override, cache, system, egui defaults)
+/// and, on a fresh cache, start the background download so the window still
+/// opens immediately. Returns the receiver the frame loop polls while it runs.
+fn install_fonts(
+    ctx: &egui::Context,
+    cache_root: &Path,
+) -> Option<mpsc::Receiver<crate::fonts::FontMsg>> {
+    let download = crate::fonts::download_needed(cache_root);
+    match crate::fonts::preferred(cache_root) {
+        Some(defs) => ctx.set_fonts(defs),
+        // No FiraCode anywhere yet: the window still has to open (and draw bold
+        // runs) while the download runs in the background.
+        None => ctx.set_fonts(crate::fonts::placeholder_defs()),
+    }
+    if !download {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let root = cache_root.to_path_buf();
+    std::thread::spawn(move || {
+        let mut send = |pct| {
+            let _ = tx.send(crate::fonts::FontMsg::Progress(pct));
+        };
+        // One retry covers a dropped connection or a truncated body; curl itself
+        // already retries transient network errors.
+        let mut result = crate::fonts::download_cached(&root, &mut send);
+        if result.is_err() {
+            std::thread::sleep(Duration::from_secs(1));
+            send(0);
+            result = crate::fonts::download_cached(&root, &mut send);
+        }
+        let _ = tx.send(crate::fonts::FontMsg::Done(result));
+    });
+    Some(rx)
+}
+
+/// Start the first-run Chromium and mermaid.js install on a worker so the
+/// window opens immediately; the same status line reports its progress and
+/// diagram work waits for it.
+fn spawn_diagram_download(
+    ctx: &egui::Context,
+    cache_dir: &Path,
+    mermaid_js: &Path,
+) -> mpsc::Receiver<DownloadMsg> {
+    let (tx, rx) = mpsc::channel();
+    let cache_dir = cache_dir.to_path_buf();
+    let mermaid_js = mermaid_js.to_path_buf();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut send = |text: &str| {
+            let _ = tx.send(DownloadMsg::Status(text.to_string()));
+            ctx.request_repaint();
+        };
+        let result = ensure_chromium_with(&cache_dir, &mut send)
+            .map_err(|e| DownloadError::Chromium(e.to_string()))
+            .and_then(|path| {
+                let renderer = Renderer {
+                    chromium: Some(path),
+                    mermaid_js,
+                    cache_dir,
+                    validated: std::sync::OnceLock::new(),
+                };
+                renderer
+                    .ensure_mermaid_js_with(&mut send)
+                    .map_err(|e| DownloadError::MermaidJs(e.to_string()))
+            });
+        let _ = tx.send(DownloadMsg::Done(result));
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Install the folder watcher for `dir`. A platform without one yields `None`
+/// for both halves and the app falls back to polling the mtime.
+fn watch_document(
+    ctx: &egui::Context,
+    dir: &Path,
+) -> (
+    Option<notify::RecommendedWatcher>,
+    Option<mpsc::Receiver<notify::Event>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let watch_ctx = ctx.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            // Wake the UI only for real changes, not our own read events.
+            if !matches!(ev.kind, notify::EventKind::Access(_)) {
+                let _ = tx.send(ev);
+                watch_ctx.request_repaint();
+            }
+        }
+    })
+    .ok();
+    let watch_rx = match watcher.as_mut() {
+        Some(w) => match w.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => Some(rx),
+            Err(_) => {
+                watcher = None;
+                None
+            }
+        },
+        None => None,
+    };
+    (watcher, watch_rx)
+}
+
 /// Apply the app theme to egui so the window chrome and the mermaid renders
 /// agree. `set_theme` selects the style; `set_visuals` guarantees the exact
 /// light/dark palette even when the OS preference is the other one.
@@ -880,74 +986,17 @@ impl App {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let restore_scroll = prefs.resume_scroll(&path);
         let positions = prefs.positions;
-        // A cached FiraCode is installed before the first frame. On a fresh
-        // cache, start with the system font (or egui's defaults) and download
-        // in the background so the window still opens immediately.
+        // A cached FiraCode is installed before the first frame; on a fresh cache
+        // the window opens on the fallback font and the download runs behind it.
         let cache_root = crate::mermaid::cache_root();
         crate::fonts::prune(&cache_root);
-        // Documented order: override, cache, system, egui defaults. On a fresh
-        // cache, start with the system font (or egui's defaults) and download
-        // in the background so the window still opens immediately.
-        let download = crate::fonts::download_needed(&cache_root);
-        match crate::fonts::preferred(&cache_root) {
-            Some(defs) => ctx.set_fonts(defs),
-            // No FiraCode anywhere yet: the window still has to open (and draw
-            // bold runs) while the download runs in the background.
-            None => ctx.set_fonts(crate::fonts::placeholder_defs()),
-        }
-        let mut font_rx = None;
-        if download {
-            let (tx, rx) = mpsc::channel();
-            let root = cache_root.clone();
-            std::thread::spawn(move || {
-                let mut send = |pct| {
-                    let _ = tx.send(crate::fonts::FontMsg::Progress(pct));
-                };
-                // One retry covers a dropped connection or a truncated body;
-                // curl itself already retries transient network errors.
-                let mut result = crate::fonts::download_cached(&root, &mut send);
-                if result.is_err() {
-                    std::thread::sleep(Duration::from_secs(1));
-                    send(0);
-                    result = crate::fonts::download_cached(&root, &mut send);
-                }
-                let _ = tx.send(crate::fonts::FontMsg::Done(result));
-            });
-            font_rx = Some(rx);
-        }
+        let font_rx = install_fonts(ctx, &cache_root);
         apply_theme(ctx, theme);
         let renderer = Renderer::new();
         // A deleted or first-run database is repopulated from the cache files;
         // the files stay authoritative and a failed store call is a no-op.
         crate::store::rebuild_cache_index(&cache_root);
-        // First-run Chromium and mermaid.js downloads run in the background so
-        // the window opens immediately and the same status line that reports
-        // font progress also reports these. Diagram work waits for them.
-        let (download_tx, download_rx) = mpsc::channel();
-        let download_cache = renderer.cache_dir.clone();
-        let download_js = renderer.mermaid_js.clone();
-        let download_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let mut send = |text: &str| {
-                let _ = download_tx.send(DownloadMsg::Status(text.to_string()));
-                download_ctx.request_repaint();
-            };
-            let result = ensure_chromium_with(&download_cache, &mut send)
-                .map_err(|e| DownloadError::Chromium(e.to_string()))
-                .and_then(|path| {
-                    let renderer = Renderer {
-                        chromium: Some(path),
-                        mermaid_js: download_js,
-                        cache_dir: download_cache,
-                        validated: std::sync::OnceLock::new(),
-                    };
-                    renderer
-                        .ensure_mermaid_js_with(&mut send)
-                        .map_err(|e| DownloadError::MermaidJs(e.to_string()))
-                });
-            let _ = download_tx.send(DownloadMsg::Done(result));
-            download_ctx.request_repaint();
-        });
+        let download_rx = spawn_diagram_download(ctx, &renderer.cache_dir, &renderer.mermaid_js);
         // `renderer` is dead after this: move its fields instead of cloning them.
         let shared = Arc::new(Renderer {
             chromium: renderer.chromium,
@@ -996,29 +1045,7 @@ impl App {
             })
         };
 
-        let dir = parent_dir(&path).to_path_buf();
-        let (tx, rx) = mpsc::channel();
-        let watch_ctx = ctx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                // Wake the UI only for real changes, not our own read events.
-                if !matches!(ev.kind, notify::EventKind::Access(_)) {
-                    let _ = tx.send(ev);
-                    watch_ctx.request_repaint();
-                }
-            }
-        })
-        .ok();
-        let watch_rx = match watcher.as_mut() {
-            Some(w) => match w.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => Some(rx),
-                Err(_) => {
-                    watcher = None;
-                    None
-                }
-            },
-            None => None,
-        };
+        let (watcher, watch_rx) = watch_document(ctx, parent_dir(&path));
         let last_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
 
         App {
