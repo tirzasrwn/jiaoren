@@ -28,6 +28,9 @@ All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
   target failed.
 - A failed mermaid.js download is reported as such instead of blaming Chromium,
   and diagrams show that reason instead of each retrying the download.
+- A `<` in prose no longer hides a later autolink: `values < 10 … https://x.test
+  > here` linkifies the URL instead of copying the whole angle-bracket run
+  verbatim.
 - Zoom and theme changes are written to the database once after a short pause,
   not on every key press, and the write happens without waiting for more input.
 

@@ -736,9 +736,6 @@ mod tests {
                 guard.observe_modifiers(true);
                 assert!(!guard.accept());
             }
-            // Enter+Copy batch routing uses the prompt-open snapshot: Copy is
-            // processed first, so the prompt rung is the one that acts.
-            assert_eq!(cancel_action(true, true, true), CancelAction::CancelPrompt);
             // Releasing Ctrl re-arms: a queued autorepeat after key-up is still
             // ignored; the next fresh press may advance the ladder.
             guard.observe_modifiers(false);

@@ -1,7 +1,7 @@
 //! Diagram rendering state: the `<mermaid>` html hook, the render queue and
 //! worker pool, and the texture bookkeeping for rasters produced by `raster`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -10,11 +10,11 @@ use crate::mermaid::{parse_svg_size, Renderer, Theme};
 
 use super::geometry::{
     bucket_for_scale, bucket_scale, clamp_pan, diagram_inline_size, keep_bucket, popup_fit_size,
-    popup_zoom_after_keys, raster_key, reanchor, zoom_anchored, RasterKey,
+    popup_zoom_after_keys, popup_zoom_input, raster_key, reanchor, zoom_anchored, RasterKey,
 };
 use super::raster::{rasterize, Raster, RasterJob};
 use super::table::table_pad;
-use super::{catch_worker, lock};
+use super::{catch_worker, lock, MAX_WORKERS};
 
 /// A render job handed to a worker thread: (diagram id, mermaid source, theme).
 type Job = (String, String, Theme);
@@ -33,14 +33,18 @@ enum WorkerMsg {
 /// which case the caller must request a repaint so the result is picked up without
 /// user input.
 fn enqueue_diagram(
-    failures: &HashMap<(String, &'static str), String>,
+    failures: &Failures,
     inflight: &mut HashSet<String>,
     sources: &HashMap<String, String>,
     queue: &Mutex<VecDeque<Job>>,
     id: &str,
     theme: Theme,
 ) -> bool {
-    if failures.contains_key(&(id.to_string(), theme.as_str())) || inflight.contains(id) {
+    if failures
+        .get(theme.as_str())
+        .is_some_and(|m| m.contains_key(id))
+        || inflight.contains(id)
+    {
         return false;
     }
     if let Some(src) = sources.get(id) {
@@ -49,6 +53,91 @@ fn enqueue_diagram(
         true
     } else {
         false
+    }
+}
+
+/// Recorded render failures, by theme then diagram id. Keyed this way so the
+/// per-frame lookup borrows the id instead of building a `(String, &str)` key.
+type Failures = HashMap<&'static str, HashMap<String, String>>;
+
+/// Cached rasters of one diagram, by resolution bucket and display density.
+type RasterSlots = BTreeMap<(u16, i32), Raster>;
+
+/// Texture cache keyed theme → diagram id → `(bucket, density)`. Lookups borrow
+/// both strings, so the per-frame draw path allocates nothing; only a new id or
+/// a new bucket pays for an owned key.
+type RasterIndex = HashMap<&'static str, HashMap<String, RasterSlots>>;
+
+#[derive(Default)]
+struct Rasters(RasterIndex);
+
+impl Rasters {
+    fn get(&self, theme: Theme, id: &str, bucket: u16, density: i32) -> Option<&Raster> {
+        self.0.get(theme.as_str())?.get(id)?.get(&(bucket, density))
+    }
+
+    fn contains(&self, theme: Theme, id: &str, bucket: u16, density: i32) -> bool {
+        self.get(theme, id, bucket, density).is_some()
+    }
+
+    /// Mark a bucket as queued under a borrowed id; allocates only for a new id.
+    fn insert_pending(&mut self, theme: Theme, id: &str, bucket: u16, density: i32) {
+        self.0
+            .entry(theme.as_str())
+            .or_default()
+            .entry(id.to_string())
+            .or_default()
+            .insert((bucket, density), Raster::Pending);
+    }
+
+    /// Store a worker result, which carries the owned key it was queued with.
+    fn insert(&mut self, key: RasterKey, raster: Raster) {
+        let (id, theme, bucket, density) = key;
+        self.0
+            .entry(theme)
+            .or_default()
+            .entry(id)
+            .or_default()
+            .insert((bucket, density), raster);
+    }
+
+    fn any_pending(&self) -> bool {
+        self.0
+            .values()
+            .flat_map(|by_id| by_id.values())
+            .any(|slots| {
+                slots
+                    .values()
+                    .any(|raster| matches!(raster, Raster::Pending))
+            })
+    }
+
+    /// Evict the Ready textures `id`/`theme` no longer needs at `density`: keep
+    /// every bucket that is on screen (the inline diagram and the popup can
+    /// differ) plus one below each as the best-ready fallback, and drop
+    /// textures rasterized at another density. `Pending` and `Failed` entries
+    /// are markers, not GPU memory, and dropping them would re-queue or retry
+    /// the same work.
+    fn prune(&mut self, id: &str, theme: Theme, buckets: &[u16], density: i32) {
+        let Some(slots) = self
+            .0
+            .get_mut(theme.as_str())
+            .and_then(|by_id| by_id.get_mut(id))
+        else {
+            return;
+        };
+        // A Ready texture is kept only when it is at the density in use and its
+        // bucket is on screen (or one below). Textures rasterized for the
+        // density the window left are dead memory and go; `Pending`/`Failed`
+        // markers stay for every density, because dropping one re-queues work.
+        slots.retain(|&(bucket, density_here), raster| {
+            !matches!(raster, Raster::Ready(_))
+                || (density_here == density && buckets.iter().any(|b| keep_bucket(*b, bucket)))
+        });
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -108,7 +197,7 @@ pub(crate) struct DiagramUi {
     /// file has no parsable size, and absent until first read succeeds.
     sizes: HashMap<String, Option<(f32, f32)>>,
     inflight: HashSet<String>,
-    failures: HashMap<(String, &'static str), String>,
+    failures: Failures,
     queue: Arc<Mutex<VecDeque<Job>>>,
     result_tx: mpsc::Sender<WorkerMsg>,
     result_rx: mpsc::Receiver<WorkerMsg>,
@@ -117,7 +206,7 @@ pub(crate) struct DiagramUi {
     raster_queue: Arc<Mutex<VecDeque<RasterJob>>>,
     /// Raster state per [`RasterKey`]; also the "queued/in-flight" marker via
     /// [`Raster::Pending`], so a key is never enqueued twice.
-    rasters: HashMap<RasterKey, Raster>,
+    rasters: Rasters,
     placeholders: HashMap<String, Placeholder>,
     /// Mirror of the app's scroll offset, for the pure re-anchor arithmetic.
     pub(crate) scroll_y: f32,
@@ -135,13 +224,21 @@ pub(crate) struct DiagramUi {
     /// Set when `popup` was opened this frame, so the opening click is not also
     /// read as a click on the dimmed background that would close it again.
     popup_fresh: bool,
-    /// False while the first-run Chromium/mermaid downloads run in the
-    /// background; diagrams show a placeholder instead of caching a
-    /// "chromium missing" failure that would outlive the install.
-    ready: bool,
-    /// Why the first-run download failed, while the gate is shut: every
-    /// diagram shows this contained error instead of retrying the download.
-    downloads_failed: Option<String>,
+    /// First-run download gate: diagrams are held until Chromium and
+    /// mermaid.js are installed, and a failed download shows its reason instead
+    /// of caching a "chromium missing" failure that would outlive the install.
+    pub(crate) gate: Gate,
+}
+
+/// Whether diagram work may run yet. One variant at a time, so "ready with a
+/// failure reason" cannot be represented.
+pub(crate) enum Gate {
+    /// Chromium/mermaid.js are still downloading: draw the "preparing" box.
+    Preparing,
+    /// The download failed: every diagram shows this reason and queues nothing.
+    Failed(String),
+    /// Downloads finished: diagrams may render.
+    Ready,
 }
 
 impl DiagramUi {
@@ -166,7 +263,7 @@ impl DiagramUi {
             result_rx: rx,
             active_workers: 0,
             raster_queue: Arc::new(Mutex::new(VecDeque::new())),
-            rasters: HashMap::new(),
+            rasters: Rasters::default(),
             placeholders: HashMap::new(),
             scroll_y: 0.0,
             scroll_adjust: 0.0,
@@ -174,8 +271,7 @@ impl DiagramUi {
             popup_closed_at: None,
             popup_closed_with_ctrl: false,
             popup_fresh: false,
-            ready: true,
-            downloads_failed: None,
+            gate: Gate::Ready,
         }
     }
 
@@ -217,33 +313,46 @@ impl DiagramUi {
         self.viewport_h = viewport_h;
     }
 
-    /// Draw a diagram inline, with the same vertical breathing room as a table
-    /// above and below. The popup draws its image directly and skips this pad.
-    /// Gate diagram work until first-run downloads finish.
-    pub(crate) fn set_ready(&mut self, ready: bool) {
-        self.ready = ready;
-        if ready {
-            // A worker may have raced the gate; retry cleanly.
-            self.failures.clear();
-            self.downloads_failed = None;
-        }
+    /// Hold diagram work until the first-run downloads finish.
+    pub(crate) fn hold_gate(&mut self) {
+        self.gate = Gate::Preparing;
+    }
+
+    /// Open the gate after a successful first-run download. A worker may have
+    /// raced the gate, so any failure recorded meanwhile is dropped.
+    pub(crate) fn open_gate(&mut self) {
+        self.gate = Gate::Ready;
+        self.failures.clear();
+    }
+
+    /// Remember that `id` failed to render in `theme`.
+    fn record_failure(&mut self, id: String, theme: Theme, msg: String) {
+        self.failures
+            .entry(theme.as_str())
+            .or_default()
+            .insert(id, msg);
     }
 
     /// The first-run download failed: keep the gate shut and show `message` on
     /// every diagram. Opening it would make each visible diagram queue a render
     /// and retry the download, blocking one after another.
     pub(crate) fn downloads_failed(&mut self, message: String) {
-        self.ready = false;
-        self.downloads_failed = Some(message);
+        self.gate = Gate::Failed(message);
     }
 
+    /// Draw a diagram inline, with the same vertical breathing room as a table
+    /// above and below. The popup draws its image directly and skips this pad.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, id: &str) {
-        if !self.ready {
-            match &self.downloads_failed {
-                Some(msg) => self.draw_error(ui, id, msg),
-                None => self.draw_preparing(ui),
+        match &self.gate {
+            Gate::Ready => {}
+            Gate::Failed(msg) => {
+                self.draw_error(ui, id, msg);
+                return;
             }
-            return;
+            Gate::Preparing => {
+                self.draw_preparing(ui);
+                return;
+            }
         }
         let pad = table_pad(ui.text_style_height(&egui::TextStyle::Body));
         // The html hook runs in a wrapping left-to-right layout, where a bare
@@ -272,9 +381,12 @@ impl DiagramUi {
     }
 
     fn show_unpadded(&mut self, ui: &mut egui::Ui, id: &str) {
-        if let Some(msg) = self.failures.get(&(id.to_string(), self.theme.as_str())) {
-            let msg = msg.clone();
-            self.draw_error(ui, id, &msg);
+        if let Some(msg) = self
+            .failures
+            .get(self.theme.as_str())
+            .and_then(|by_id| by_id.get(id))
+        {
+            self.draw_error(ui, id, msg);
             return;
         }
         match self.renderer.cached(id, self.theme) {
@@ -327,16 +439,25 @@ impl DiagramUi {
                 WorkerMsg::Diagram((id, theme, result)) => {
                     self.inflight.remove(&id);
                     if let Err(msg) = result {
-                        self.failures.insert((id, theme.as_str()), msg);
+                        self.record_failure(id, theme, msg);
                     }
                 }
                 WorkerMsg::Raster(key, Ok(image)) => {
+                    if !self.sources.contains_key(&key.0) {
+                        // The document changed while this raster was queued:
+                        // uploading it would keep a dead texture alive for the
+                        // rest of the session (nothing prunes other ids).
+                        continue;
+                    }
                     // Only the UI thread ever creates a texture.
                     let name = format!("jiaoren-raster-{}-{}-{}-{}", key.0, key.1, key.2, key.3);
                     let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
                     self.rasters.insert(key, Raster::Ready(handle));
                 }
                 WorkerMsg::Raster(key, Err(msg)) => {
+                    if !self.sources.contains_key(&key.0) {
+                        continue;
+                    }
                     self.rasters.insert(key, Raster::Failed(msg));
                 }
             }
@@ -344,7 +465,7 @@ impl DiagramUi {
         if !self.inflight.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.rasters.values().any(|r| matches!(r, Raster::Pending)) {
+        if self.rasters.any_pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if got {
@@ -354,43 +475,76 @@ impl DiagramUi {
     }
 
     fn maybe_spawn(&mut self) {
-        while self.active_workers < 4 {
+        while self.active_workers < MAX_WORKERS {
             // Diagram renders gate new content, so they go first.
             let job = lock(&self.queue).pop_front();
             if let Some((id, source, theme)) = job {
-                self.active_workers += 1;
-                let renderer = Arc::clone(&self.renderer);
-                let tx = self.result_tx.clone();
-                thread::spawn(move || {
-                    let res = catch_worker("diagram", || {
-                        renderer
-                            .render(&id, &source, theme)
-                            .map_err(|e| e.to_string())
-                    })
-                    .and_then(std::convert::identity);
-                    let _ = tx.send(WorkerMsg::Diagram((id, theme, res)));
-                });
+                self.spawn_diagram(id, source, theme);
                 continue;
             }
             let job = lock(&self.raster_queue).pop_front();
-            if let Some(RasterJob {
-                key,
-                path,
-                w,
-                h,
-                scale,
-            }) = job
-            {
-                self.active_workers += 1;
-                let tx = self.result_tx.clone();
-                thread::spawn(move || {
-                    let res = catch_worker("raster", || rasterize(&path, w, h, scale))
-                        .and_then(std::convert::identity);
-                    let _ = tx.send(WorkerMsg::Raster(key, res));
-                });
+            if let Some(job) = job {
+                self.spawn_raster(job);
                 continue;
             }
             break;
+        }
+    }
+
+    /// Render one diagram on its own thread. A refused thread is reported as
+    /// that diagram's failure: counting a slot that never started would leave
+    /// `active_workers` at the cap forever and stop every later render.
+    fn spawn_diagram(&mut self, id: String, source: String, theme: Theme) {
+        let renderer = Arc::clone(&self.renderer);
+        let tx = self.result_tx.clone();
+        let fail_id = id.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let res = catch_worker("diagram", || {
+                renderer
+                    .render(&id, &source, theme)
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(std::convert::identity);
+            let _ = tx.send(WorkerMsg::Diagram((id, theme, res)));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                // Nothing will report for this job, so drop its marker too: a
+                // leftover id keeps `poll` asking for a 100 ms repaint forever.
+                self.inflight.remove(&fail_id);
+                self.record_failure(fail_id, theme, format!("spawn render worker: {e}"));
+            }
+        }
+    }
+
+    /// Rasterize one queued SVG on its own thread, with the same spawn-failure
+    /// rule as [`Self::spawn_diagram`].
+    fn spawn_raster(
+        &mut self,
+        RasterJob {
+            key,
+            path,
+            w,
+            h,
+            scale,
+        }: RasterJob,
+    ) {
+        let tx = self.result_tx.clone();
+        let fail_key = key.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let res = catch_worker("raster", || rasterize(&path, w, h, scale))
+                .and_then(std::convert::identity);
+            let _ = tx.send(WorkerMsg::Raster(key, res));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                self.rasters.insert(
+                    fail_key,
+                    Raster::Failed(format!("spawn raster worker: {e}")),
+                );
+            }
         }
     }
 
@@ -409,6 +563,21 @@ impl DiagramUi {
             }
             Err(_) => None,
         }
+    }
+
+    /// Intrinsic SVG size for `id` in `theme`, for a placeholder whose file may
+    /// not exist yet. The draw path asks for every diagram every frame, so a
+    /// missing file must cost one `stat`, not an `open`+`read` that can only
+    /// fail; the size is cached once the file appears.
+    fn intrinsic_if_present(&mut self, id: &str, theme: Theme, svg: &Path) -> Option<(f32, f32)> {
+        let key = format!("{id}-{}", theme.as_str());
+        if let Some(size) = self.sizes.get(&key) {
+            return *size;
+        }
+        if !svg.exists() {
+            return None;
+        }
+        self.intrinsic(id, theme, svg)
     }
 
     /// The texture that covers drawing `id` at `display_width` points: request
@@ -431,14 +600,14 @@ impl DiagramUi {
         // raster that matches. `display_width` is in points, so `ppp` appears
         // only here and in `bucket_scale` — never twice.
         let bucket = bucket_for_scale(display_width / iw, iw, ih, ppp);
-        let key = raster_key(id, theme, bucket, ppp);
+        let density = (ppp * 100.0).round() as i32;
         // Request lazily (only when this size needs it); the `Pending` marker
-        // keeps the same key from being queued twice.
-        if !self.rasters.contains_key(&key) {
+        // keeps the same bucket from being queued twice.
+        if !self.rasters.contains(theme, id, bucket, density) {
             let scale = bucket_scale(bucket, ppp);
-            self.rasters.insert(key.clone(), Raster::Pending);
+            self.rasters.insert_pending(theme, id, bucket, density);
             lock(&self.raster_queue).push_back(RasterJob {
-                key,
+                key: raster_key(id, theme, bucket, ppp),
                 path: svg.to_path_buf(),
                 w: iw,
                 h: ih,
@@ -447,35 +616,27 @@ impl DiagramUi {
             self.maybe_spawn();
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let mut failed: Option<String> = None;
+        let mut failed: Option<&str> = None;
         for b in (1..=bucket).rev() {
-            match self.rasters.get(&raster_key(id, theme, b, ppp)) {
+            match self.rasters.get(theme, id, b, density) {
                 Some(Raster::Ready(tex)) => return (RasterDraw::Ready(tex.clone()), b),
-                Some(Raster::Failed(msg)) if failed.is_none() => failed = Some(msg.clone()),
+                Some(Raster::Failed(msg)) if failed.is_none() => failed = Some(msg),
                 _ => {}
             }
         }
         match failed {
-            Some(msg) => (RasterDraw::Failed(msg), bucket),
+            // One copy, and only while this diagram is failing.
+            Some(msg) => (RasterDraw::Failed(msg.to_string()), bucket),
             None => (RasterDraw::Pending, bucket),
         }
     }
 
-    /// Evict the raster textures this diagram/theme no longer needs: keep every
-    /// bucket that is on screen (the inline diagram and the popup can differ)
-    /// plus one below each as the best-ready fallback; drop the rest. Passing
+    /// Evict the raster textures this diagram/theme no longer needs. Passing
     /// all on-screen buckets matters: pruning to just the inline one while the
     /// popup needs a sharper bucket would evict it and re-render every frame.
-    /// `Pending` and `Failed` entries are markers, not GPU memory, and dropping
-    /// them would re-queue or retry the same work.
-    fn prune_rasters(&mut self, id: &str, theme: Theme, buckets: &[u16]) {
-        let theme = theme.as_str();
-        self.rasters.retain(|key, raster| {
-            if key.0 != id || key.1 != theme || !matches!(raster, Raster::Ready(_)) {
-                return true;
-            }
-            buckets.iter().any(|b| keep_bucket(*b, key.2))
-        });
+    fn prune_rasters(&mut self, id: &str, theme: Theme, buckets: &[u16], ppp: f32) {
+        self.rasters
+            .prune(id, theme, buckets, (ppp * 100.0).round() as i32);
     }
 
     fn draw_svg(&mut self, ui: &mut egui::Ui, id: &str, svg: &Path, theme: Theme) {
@@ -485,7 +646,7 @@ impl DiagramUi {
         // The popup prunes this diagram's union of buckets; doing it here too
         // would evict the sharper texture the popup is about to draw.
         if self.popup.is_none() {
-            self.prune_rasters(id, theme, &[bucket]);
+            self.prune_rasters(id, theme, &[bucket], ui.ctx().pixels_per_point());
         }
         match draw {
             RasterDraw::Ready(tex) => {
@@ -557,34 +718,14 @@ impl DiagramUi {
                 }
             },
         };
-        let (esc, quit_key, ctrl_c, plus, minus, wheel_up, wheel_down, h, l, j, k, zero, fit) = ctx
-            .input(|i| {
-                // Read wheel notches, not `smooth_scroll_delta`: the smoothed value
-                // spans many frames and would multiply one notch into many steps.
-                let (mut up, mut down) = (false, false);
-                for event in &i.events {
-                    if let egui::Event::MouseWheel { delta, .. } = event {
-                        up |= delta.y > 0.0;
-                        down |= delta.y < 0.0;
-                    }
-                }
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Q) && !i.modifiers.any(),
-                    (i.key_pressed(egui::Key::C) && (i.modifiers.command || i.modifiers.ctrl))
-                        || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                    i.key_pressed(egui::Key::Minus),
-                    up,
-                    down,
-                    i.key_pressed(egui::Key::H),
-                    i.key_pressed(egui::Key::L),
-                    i.key_pressed(egui::Key::J),
-                    i.key_pressed(egui::Key::K),
-                    i.key_pressed(egui::Key::Num0),
-                    i.key_pressed(egui::Key::A),
-                )
-            });
+        let (esc, quit_key, ctrl_c) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Q) && !i.modifiers.any(),
+                (i.key_pressed(egui::Key::C) && (i.modifiers.command || i.modifiers.ctrl))
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            )
+        });
         if esc || quit_key || ctrl_c {
             self.popup = None;
             self.popup_closed_at = Some(input_time);
@@ -601,26 +742,11 @@ impl DiagramUi {
             });
             return;
         }
-        let steps = i32::from(plus || wheel_up) - i32::from(minus || wheel_down);
+        let (steps, zero, fit, key_pan) = popup_zoom_input(ctx);
         let zoom_before = zoom;
         let reset = zero || fit;
         zoom = popup_zoom_after_keys(zoom, steps, reset);
-        pan += egui::vec2(
-            if l {
-                40.0
-            } else if h {
-                -40.0
-            } else {
-                0.0
-            },
-            if j {
-                40.0
-            } else if k {
-                -40.0
-            } else {
-                0.0
-            },
-        );
+        pan += key_pan;
 
         let (iw, ih) = match &svg {
             Some(svg) => self
@@ -650,7 +776,7 @@ impl DiagramUi {
         let ppp = ctx.pixels_per_point();
         let inline_w = diagram_inline_size((iw, ih), column, self.zoom, self.viewport_h).0;
         let inline_bucket = bucket_for_scale(inline_w / iw, iw, ih, ppp);
-        self.prune_rasters(&id, raster_theme, &[bucket, inline_bucket]);
+        self.prune_rasters(&id, raster_theme, &[bucket, inline_bucket], ppp);
 
         let panel = egui::Rect::from_center_size(screen.center(), avail);
         let view_rect = egui::Rect::from_min_size(panel.min + egui::vec2(pad, pad), view);
@@ -673,80 +799,18 @@ impl DiagramUi {
             pan = zoom_anchored(pan, anchor, old_size, image);
         }
         pan = clamp_pan(pan, image, view);
-        let dimmed = egui::Area::new(egui::Id::new("jiaoren-diagram-popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen, egui::Sense::click());
-                let painter = ui.painter().clone();
-                painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                // The popup panel stays; only the inner padding is gone. No
-                // border: the panel fill alone frames the picture.
-                painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
-                let drag = ui.interact(
-                    view_rect,
-                    egui::Id::new("jiaoren-diagram-popup-drag"),
-                    egui::Sense::drag(),
-                );
-                let dragging = drag.dragged();
-                if dragging {
-                    pan = clamp_pan(pan + drag.drag_delta(), image, view);
-                }
-                drag.on_hover_cursor(if dragging {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-                let clipped = painter.with_clip_rect(view_rect);
-                let image_rect = egui::Rect::from_min_size(view_rect.min + pan, image);
-                match &draw {
-                    RasterDraw::Ready(tex) => {
-                        clipped.image(
-                            tex.id(),
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    RasterDraw::Failed(msg) => {
-                        let galley = clipped.layout(
-                            format!("diagram error: {msg}"),
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::RED,
-                            dw.max(1.0),
-                        );
-                        clipped.galley(image_rect.min, galley, egui::Color32::RED);
-                        if let Some(src) = self.sources.get(&id) {
-                            let galley = clipped.layout(
-                                src.clone(),
-                                egui::FontId::monospace(12.0),
-                                egui::Color32::from_gray(180),
-                                dw.max(1.0),
-                            );
-                            clipped.galley(
-                                image_rect.min + egui::vec2(0.0, 20.0),
-                                galley,
-                                egui::Color32::from_gray(180),
-                            );
-                        }
-                    }
-                    RasterDraw::Pending => {
-                        clipped.rect_filled(image_rect, 0.0, egui::Color32::from_gray(40));
-                        clipped.text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "rendering diagram…",
-                            egui::FontId::proportional(16.0),
-                            egui::Color32::from_gray(180),
-                        );
-                    }
-                }
-                response.clicked()
-            })
-            .inner;
-
+        let dimmed = paint_popup(
+            ctx,
+            screen,
+            panel,
+            view_rect,
+            view,
+            image,
+            &mut pan,
+            &draw,
+            &self.sources,
+            &id,
+        );
         pan = clamp_pan(pan, image, view);
         self.popup = Some(PopupState { id, zoom, pan });
         // A click on the dim background outside the popup window closes it.
@@ -777,8 +841,8 @@ impl DiagramUi {
         let path = self.renderer.svg_path(id, self.theme);
         let other_path = self.renderer.svg_path(id, other);
         let (w, h) = self
-            .intrinsic(id, self.theme, &path)
-            .or_else(|| self.intrinsic(id, other, &other_path))
+            .intrinsic_if_present(id, self.theme, &path)
+            .or_else(|| self.intrinsic_if_present(id, other, &other_path))
             .unwrap_or((640.0, 320.0));
         let (w, h) = diagram_inline_size((w, h), self.column, self.zoom, self.viewport_h);
         let viewport_top = ui.clip_rect().top();
@@ -801,6 +865,101 @@ impl DiagramUi {
     }
 }
 
+/// Paint one frame of the diagram overlay: dimmed background, popup panel,
+/// drag pan and the raster, error (with its source) or pending placeholder.
+/// Returns whether the dimmed background was clicked, which the caller reads as
+/// "close".
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one frame of overlay geometry, raster state and sources"
+)]
+fn paint_popup(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    panel: egui::Rect,
+    view_rect: egui::Rect,
+    view: egui::Vec2,
+    image: egui::Vec2,
+    pan: &mut egui::Vec2,
+    draw: &RasterDraw,
+    sources: &HashMap<String, String>,
+    id: &str,
+) -> bool {
+    egui::Area::new(egui::Id::new("jiaoren-diagram-popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, egui::Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            // The popup panel stays; only the inner padding is gone. No border:
+            // the panel fill alone frames the picture.
+            painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
+            let drag = ui.interact(
+                view_rect,
+                egui::Id::new("jiaoren-diagram-popup-drag"),
+                egui::Sense::drag(),
+            );
+            let dragging = drag.dragged();
+            if dragging {
+                *pan = clamp_pan(*pan + drag.drag_delta(), image, view);
+            }
+            drag.on_hover_cursor(if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+            let clipped = painter.with_clip_rect(view_rect);
+            let image_rect = egui::Rect::from_min_size(view_rect.min + *pan, image);
+            match draw {
+                RasterDraw::Ready(tex) => {
+                    clipped.image(
+                        tex.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                RasterDraw::Failed(msg) => {
+                    let galley = clipped.layout(
+                        format!("diagram error: {msg}"),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::RED,
+                        image.x.max(1.0),
+                    );
+                    clipped.galley(image_rect.min, galley, egui::Color32::RED);
+                    if let Some(src) = sources.get(id) {
+                        let galley = clipped.layout(
+                            src.clone(),
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::from_gray(180),
+                            image.x.max(1.0),
+                        );
+                        clipped.galley(
+                            image_rect.min + egui::vec2(0.0, 20.0),
+                            galley,
+                            egui::Color32::from_gray(180),
+                        );
+                    }
+                }
+                RasterDraw::Pending => {
+                    clipped.rect_filled(image_rect, 0.0, egui::Color32::from_gray(40));
+                    clipped.text(
+                        image_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "rendering diagram…",
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::from_gray(180),
+                    );
+                }
+            }
+            response.clicked()
+        })
+        .inner
+}
+
 #[cfg(test)]
 mod tests {
     mod diagram {
@@ -817,22 +976,40 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
-            ui.set_ready(false);
+            ui.hold_gate();
             ui.downloads_failed("chromium not available".into());
             // A failed download must not open the gate: every visible diagram
             // shows the contained error instead of queueing a render.
-            assert!(!ui.ready);
-            assert_eq!(
-                ui.downloads_failed.as_deref(),
-                Some("chromium not available")
-            );
+            assert!(matches!(
+                &ui.gate,
+                Gate::Failed(msg) if msg == "chromium not available"
+            ));
             assert!(lock(&ui.queue).is_empty());
             // A successful download still opens it and clears the reason.
-            ui.set_ready(true);
-            assert!(ui.ready);
-            assert_eq!(ui.downloads_failed, None);
+            ui.open_gate();
+            assert!(matches!(ui.gate, Gate::Ready));
+        }
+
+        #[test]
+        fn holding_the_gate_clears_a_previous_failure_reason() {
+            let d = std::env::temp_dir().join(format!("jiaoren-gate2-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, HashMap::new(), Theme::Light);
+            ui.downloads_failed("chromium not available".into());
+            ui.hold_gate();
+            // The three states are exclusive: a retry cannot leave the old
+            // reason on screen while the gate is "preparing".
+            assert!(matches!(ui.gate, Gate::Preparing));
+            ui.open_gate();
+            assert!(matches!(ui.gate, Gate::Ready));
         }
 
         #[test]
@@ -886,8 +1063,8 @@ mod tests {
             // A failed render must not be queued again this session, even though the
             // on-disk cache never got a png/err (.err is only written for diagram errors).
             let failures = HashMap::from([(
-                ("abc".to_string(), "light"),
-                "chromium not found".to_string(),
+                "light",
+                HashMap::from([("abc".to_string(), "chromium not found".to_string())]),
             )]);
             let mut inflight = HashSet::new();
             let queue = Mutex::new(VecDeque::new());
@@ -906,7 +1083,10 @@ mod tests {
         #[test]
         fn failure_is_theme_scoped() {
             // A Light-mode failure must not suppress the same id under Dark.
-            let failures = HashMap::from([(("abc".to_string(), "light"), "boom".to_string())]);
+            let failures = HashMap::from([(
+                "light",
+                HashMap::from([("abc".to_string(), "boom".to_string())]),
+            )]);
             let mut inflight = HashSet::new();
             let queue = Mutex::new(VecDeque::new());
             assert!(!enqueue_diagram(
@@ -951,6 +1131,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
             let ctx = egui::Context::default();
@@ -968,8 +1149,114 @@ mod tests {
             assert_eq!(bucket, 1);
             assert!(matches!(draw, RasterDraw::Failed(msg) if msg == "boom"));
             // The recorded failure stays put: no retry of the same bucket.
-            assert!(matches!(ui.rasters.get(&key), Some(Raster::Failed(_))));
+            assert!(matches!(
+                ui.rasters.get(
+                    Theme::Light,
+                    "abc",
+                    1,
+                    (ctx.pixels_per_point() * 100.0).round() as i32
+                ),
+                Some(Raster::Failed(_))
+            ));
             assert!(lock(&ui.raster_queue).is_empty());
+        }
+
+        #[test]
+        fn never_spawns_more_than_the_worker_cap() {
+            let d = std::env::temp_dir().join(format!("jiaoren-cap-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d.clone(),
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, HashMap::new(), Theme::Light);
+            // Raster jobs on a missing file fail fast and touch no network or
+            // browser, so the cap is exercised without spawning Chromium.
+            for i in 0..MAX_WORKERS + 2 {
+                let key = raster_key(&format!("id{i}"), Theme::Light, 1, 1.0);
+                lock(&ui.raster_queue).push_back(RasterJob {
+                    key,
+                    path: d.join("missing.svg"),
+                    w: 10.0,
+                    h: 10.0,
+                    scale: 1.0,
+                });
+            }
+            ui.maybe_spawn();
+            assert_eq!(ui.active_workers, MAX_WORKERS);
+            assert_eq!(lock(&ui.raster_queue).len(), 2);
+            // Drain, so the test leaves no thread behind and the counter settles.
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ui.active_workers > 0 && std::time::Instant::now() < deadline {
+                ui.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(ui.active_workers, 0);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn drops_a_raster_for_a_diagram_the_document_no_longer_has() {
+            let d = std::env::temp_dir().join(format!("jiaoren-stale-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            let mut ui = DiagramUi::new(r, sources(), Theme::Light);
+            let ctx = egui::Context::default();
+            let key = raster_key("gone", Theme::Light, 1, ctx.pixels_per_point());
+            ui.result_tx
+                .send(WorkerMsg::Raster(
+                    key.clone(),
+                    Ok(egui::ColorImage::filled([2, 2], egui::Color32::RED)),
+                ))
+                .unwrap();
+            ui.poll(&ctx);
+            // The id is not in this document's sources: the texture must not be
+            // uploaded, because nothing prunes textures for other ids.
+            assert!(!ui.rasters.contains(
+                Theme::Light,
+                "gone",
+                1,
+                (ctx.pixels_per_point() * 100.0).round() as i32
+            ));
+            assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
+        fn prune_drops_ready_textures_at_another_display_density() {
+            let ctx = egui::Context::default();
+            let texture = |name: &str| {
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::filled([1, 1], egui::Color32::RED),
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            let mut rasters = Rasters::default();
+            rasters.insert(
+                raster_key("abc", Theme::Light, 1, 1.0),
+                Raster::Ready(texture("old-density")),
+            );
+            rasters.insert(
+                raster_key("abc", Theme::Light, 1, 2.0),
+                Raster::Ready(texture("new-density")),
+            );
+            rasters.insert(raster_key("abc", Theme::Light, 3, 1.0), Raster::Pending);
+            rasters.prune("abc", Theme::Light, &[1], 200);
+            // The bucket on screen keeps its texture at the current density...
+            assert!(rasters.get(Theme::Light, "abc", 1, 200).is_some());
+            // ...the same bucket at the density the window left is evicted...
+            assert!(rasters.get(Theme::Light, "abc", 1, 100).is_none());
+            // ...and a queued marker is work, not memory, so it stays.
+            assert!(matches!(
+                rasters.get(Theme::Light, "abc", 3, 100),
+                Some(Raster::Pending)
+            ));
         }
 
         #[test]
@@ -979,6 +1266,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: d.join("mermaid.min.js"),
                 cache_dir: d,
+                validated: std::sync::OnceLock::new(),
             });
             let mut ui = DiagramUi::new(r, sources(), Theme::Light);
             assert!(enqueue_diagram(

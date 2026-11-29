@@ -40,22 +40,30 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(hasher.hex())
 }
 
+/// Remove `path` and describe the outcome in one clause, so an error message
+/// never claims a deletion that did not happen.
+fn delete_note(path: &Path) -> String {
+    match std::fs::remove_file(path) {
+        Ok(()) => "download deleted".to_string(),
+        Err(e) => format!("could not delete {}: {e}", path.display()),
+    }
+}
+
 /// Verify a downloaded temp file against a pinned SHA-256. A mismatch deletes
 /// the file and returns a message that names the artifact and both digests.
 pub(crate) fn verify_sha256(path: &Path, expected: &str, label: &str) -> Result<(), String> {
     let actual = match sha256_file(path) {
         Ok(hash) => hash,
         Err(e) => {
-            let _ = std::fs::remove_file(path);
-            return Err(format!("{label}: {e}"));
+            return Err(format!("{label}: {e}; {}", delete_note(path)));
         }
     };
     if actual.eq_ignore_ascii_case(expected) {
         return Ok(());
     }
-    let _ = std::fs::remove_file(path);
     Err(format!(
-        "{label}: sha256 mismatch (expected {expected}, got {actual}); download deleted"
+        "{label}: sha256 mismatch (expected {expected}, got {actual}); {}",
+        delete_note(path)
     ))
 }
 
@@ -68,9 +76,9 @@ fn reject_oversized(path: &Path, max_bytes: u64) -> Result<(), String> {
     if len <= max_bytes {
         return Ok(());
     }
-    let _ = std::fs::remove_file(path);
     Err(format!(
-        "download is {len} bytes (limit {max_bytes} bytes); deleted"
+        "download is {len} bytes (limit {max_bytes} bytes); {}",
+        delete_note(path)
     ))
 }
 
@@ -211,19 +219,26 @@ pub(crate) fn curl(
         let _ = child.kill();
         let _ = child.wait();
         let _ = progress_handle.join();
-        let _ = std::fs::remove_file(dest);
-        return Err(msg);
+        while let Ok(pct) = pct_rx.try_recv() {
+            progress(pct);
+        }
+        return Err(format!("{msg}; {}", delete_note(dest)));
     }
     let _ = progress_handle.join();
+    // `join` guarantees no further sends, so this catches the last percentage
+    // the reader saw while exiting.
+    while let Ok(pct) = pct_rx.try_recv() {
+        progress(pct);
+    }
     let status = child.wait().map_err(|e| format!("wait curl: {e}"))?;
     if !status.success() {
-        let _ = std::fs::remove_file(dest);
+        let note = delete_note(dest);
         let cap = if status.code() == Some(63) {
             format!(" (exceeds {max_bytes} bytes)")
         } else {
             String::new()
         };
-        return Err(format!("curl exited {status}{cap}"));
+        return Err(format!("curl exited {status}{cap}; {note}"));
     }
     reject_oversized(dest, max_bytes)
 }
@@ -412,13 +427,10 @@ impl Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{curl, curl_command, parse_percent, reject_oversized, sha256_hex, verify_sha256};
+    use super::{
+        curl, curl_command, delete_note, parse_percent, reject_oversized, sha256_hex, verify_sha256,
+    };
     use std::path::Path;
-    use std::sync::Mutex;
-
-    /// Serializes `JIAOREN_CURL` overrides between the streaming tests.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
     impl EnvVar {
@@ -447,6 +459,20 @@ mod tests {
             format!(
                 "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt {chunks} ]; do printf '0123456789%.0s' 1 2 3 4 5 6 7 8 9 10; i=$((i+1)); done\n"
             ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Fake curl that ends its body first and only then prints a percentage, so
+    /// the tail of the progress stream arrives after the body loop is done.
+    fn fake_curl_late_progress(dir: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-curl-late");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf 'body'\nexec 1>&-\nsleep 0.2\nprintf '100  2.6M  100  2.6M    0     0\\n' >&2\n",
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -530,7 +556,9 @@ mod tests {
 
     #[test]
     fn curl_aborts_a_stream_larger_than_the_cap() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("over-cap");
         let fake = fake_curl(&dir, 50); // 5000 bytes, cap is 1000
         let _env = EnvVar::set("JIAOREN_CURL", &fake);
@@ -543,7 +571,9 @@ mod tests {
 
     #[test]
     fn curl_streams_a_body_under_the_cap_to_disk() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("under-cap");
         let fake = fake_curl(&dir, 5); // 500 bytes, cap is 1000
         let _env = EnvVar::set("JIAOREN_CURL", &fake);
@@ -570,5 +600,41 @@ mod tests {
         assert_eq!(parse_percent("  % Total    % Received"), None);
         assert_eq!(parse_percent("101  x"), None);
         assert_eq!(parse_percent(""), None);
+    }
+
+    #[test]
+    fn delete_note_reports_a_successful_removal() {
+        let dir = temp_dir("delete-ok");
+        let path = dir.join("body.tmp");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(delete_note(&path), "download deleted");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_note_names_a_failed_removal() {
+        let dir = temp_dir("delete-fail");
+        let note = delete_note(&dir.join("absent.tmp"));
+        assert!(note.contains("could not delete"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_reports_the_last_percentage_after_the_body_ends() {
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("late-progress");
+        let fake = fake_curl_late_progress(&dir);
+        let _env = EnvVar::set("JIAOREN_CURL", &fake);
+        let dest = dir.join("body.tmp");
+        let mut seen = Vec::new();
+        curl("https://example.com/x", &dest, 5, 1000, &mut |pct| {
+            seen.push(pct);
+        })
+        .unwrap();
+        assert_eq!(seen.last(), Some(&100));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
