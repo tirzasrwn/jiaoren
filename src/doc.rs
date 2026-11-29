@@ -449,6 +449,38 @@ pub fn is_paragraph_start(line: &str) -> bool {
     !t.contains('|')
 }
 
+/// True when `line` is paragraph text: [`is_paragraph_start`] plus the shapes
+/// whose block takers have already declined it — 0–3 columns of hanging indent,
+/// inline HTML (not a raw block), an ATX marker without a space, and an inline
+/// `|`. Claiming these keeps one paragraph in one block instead of splitting it
+/// around a line the library would have joined (audit P-02).
+fn is_paragraph_text(line: &str) -> bool {
+    let t = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+    let indent = t.len() - t.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let body = &t[indent..];
+    if is_paragraph_start(body) {
+        return true;
+    }
+    match body.as_bytes().first() {
+        Some(b'<') => !opens_raw_html_block(line),
+        Some(b'#') => atx_heading(body).is_none(),
+        _ if body.contains('|') => !is_block_boundary(body),
+        _ => false,
+    }
+}
+
+/// True when a GFM table starts at `lines[j]`: the row carries a `|` and the
+/// next line is a delimiter row, so the table taker must own both lines.
+fn starts_table(lines: &[&str], j: usize) -> bool {
+    lines[j].contains('|')
+        && lines
+            .get(j + 1)
+            .is_some_and(|next| looks_like_delimiter_row(next))
+}
+
 fn is_thematic_break(t: &str) -> bool {
     let mut marks = t.chars().filter(|c| !c.is_whitespace());
     let Some(m) = marks.next() else {
@@ -705,13 +737,7 @@ fn is_setext_underline(line: &str) -> bool {
 /// A paragraph continuation may be indented 1–3 spaces (CommonMark allows a
 /// hanging indent); 4+ spaces is code or a nested block, so the run ends there.
 fn is_paragraph_continuation(line: &str) -> bool {
-    let t = line.trim_end_matches(['\r', '\n', ' ', '\t']);
-    let indent = t.len() - t.trim_start_matches(' ').len();
-    match indent {
-        0 => is_paragraph_start(t),
-        1..=3 => is_paragraph_start(t.trim_start_matches(' ')),
-        _ => false,
-    }
+    is_paragraph_text(line)
 }
 
 /// A paragraph line with trailing CR/LF removed. Two or more trailing spaces
@@ -956,11 +982,11 @@ impl Prep<'_> {
     /// win, so the title and the underline are emitted as a heading placeholder.
     fn take_paragraph(&mut self, lines: &[&str], start: usize) -> Option<usize> {
         let line = lines[start];
-        if !(is_paragraph_start(line) || is_standalone_image_start(line)) {
+        if !(is_paragraph_text(line) || is_standalone_image_start(line)) {
             return None;
         }
         let mut j = start + 1;
-        while j < lines.len() && is_paragraph_continuation(lines[j]) {
+        while j < lines.len() && is_paragraph_continuation(lines[j]) && !starts_table(lines, j) {
             j += 1;
         }
         let setext_end = if j < lines.len() && is_setext_underline(lines[j]) {
@@ -1576,6 +1602,16 @@ fn opens_raw_html_block(line: &str) -> bool {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
+    // A tag name must be followed by whitespace, the tag end or a self-closing
+    // slash. `<https://…>`, `<mailto:…>` and `<user@host>` fail this and are
+    // autolinks: they belong to the paragraph path, not to a raw block.
+    let after = &body[name.len()..];
+    if !name.is_empty()
+        && !(after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || matches!(c, '>' | '/')))
+    {
+        return false;
+    }
     !INLINE_HTML_TAGS
         .iter()
         .any(|tag| tag.eq_ignore_ascii_case(&name))
@@ -2942,8 +2978,13 @@ mod tests {
 
         #[test]
         fn pipes_in_list_quote_indent_are_never_tables() {
-            let out = prepare("a | b alone\n", Path::new("/d")).markdown;
-            assert!(out.contains("a | b alone"));
+            let p = prepare("a | b alone\n", Path::new("/d"));
+            assert!(p.tables.is_empty());
+            assert!(
+                p.paragraphs.values().any(|s| s == "a | b alone"),
+                "{:?}",
+                p.paragraphs
+            );
             let md = "- | a | b |\n  |---|---|\n> | q |\n\n    | code |\n";
             let p = prepare(md, Path::new("/d"));
             assert!(p.tables.is_empty());
@@ -3560,7 +3601,9 @@ mod tests {
 
         #[test]
         fn thematic_break_and_indented_line_are_not_paragraphs() {
-            let md = "---\n\n***\n\n  indented\n";
+            // 4 columns is indented code; 1–3 columns is a paragraph with a
+            // hanging indent and is claimed as prose (audit P-02).
+            let md = "---\n\n***\n\n    indented\n";
             assert!(prepare(md, Path::new("/d")).paragraphs.is_empty());
         }
 
@@ -3657,8 +3700,75 @@ mod tests {
                 "every raw prose path must strip comments: {:?}",
                 p.markdown
             );
-            assert!(p.markdown.contains("Use a | b syntax"), "{:?}", p.markdown);
+            assert!(
+                p.paragraphs.values().all(|s| !s.contains("<!--")),
+                "a claimed pipe paragraph must not keep a comment: {:?}",
+                p.paragraphs
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Use a | b syntax")),
+                "{:?}",
+                p.paragraphs
+            );
             assert!(p.markdown.contains("outro"), "{:?}", p.markdown);
+        }
+
+        #[test]
+        fn paragraph_starting_with_inline_html_is_one_block() {
+            let p = prepare("<b>bold</b> first line\nsecond line\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "<b>bold</b> first line\nsecond line"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn leading_one_space_paragraph_is_one_block() {
+            let p = prepare(" first line\nsecond line\nthird line\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "first line\nsecond line\nthird line"),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("#hashtag is a thing\nand more text\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "#hashtag is a thing\nand more text"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn interior_pipe_line_stays_in_one_paragraph() {
+            let p = prepare("alpha\nbeta | gamma\ndelta\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "alpha\nbeta | gamma\ndelta"),
+                "{:?}",
+                p.paragraphs
+            );
+            // A real table directly after a paragraph still wins both lines.
+            let p = prepare("intro\n| a | b |\n|---|---|\n| 1 | 2 |\n", Path::new("/d"));
+            assert_eq!(p.tables.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs.values().any(|s| s == "intro"),
+                "{:?}",
+                p.paragraphs
+            );
         }
 
         #[test]
@@ -3679,10 +3789,12 @@ mod tests {
                       > <!-- fenced -->\n\
                       > ```\n";
             let p = prepare(md, Path::new("/d"));
+            let prose: String = p.paragraphs.values().cloned().collect();
             assert!(
-                p.markdown.matches("<!--").count() == 2,
-                "inline code and fenced code keep their comments: {:?}",
-                p.markdown
+                p.markdown.matches("<!--").count() + prose.matches("<!--").count() == 2,
+                "inline code and fenced code keep their comments: {:?} / {:?}",
+                p.markdown,
+                p.paragraphs
             );
         }
 
@@ -4210,6 +4322,32 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(out.contains("<a href=\"https://x.test\">"), "{out}");
+        }
+
+        #[test]
+        fn standalone_angle_autolink_stays_in_a_paragraph() {
+            let p = prepare("<https://example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("<https://example.com>")),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("See the docs at\n<https://example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("<https://example.com>")),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("<mailto:test@example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            let p = prepare("<test@example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
         }
     }
 
