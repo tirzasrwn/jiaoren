@@ -56,9 +56,6 @@ fn enqueue_diagram(
     }
 }
 
-/// Texture cache keyed theme → diagram id → `(bucket, density)`. Lookups borrow
-/// both strings, so the per-frame draw path allocates nothing; only a new id or
-/// a new bucket pays for an owned key.
 /// Recorded render failures, by theme then diagram id. Keyed this way so the
 /// per-frame lookup borrows the id instead of building a `(String, &str)` key.
 type Failures = HashMap<&'static str, HashMap<String, String>>;
@@ -66,7 +63,9 @@ type Failures = HashMap<&'static str, HashMap<String, String>>;
 /// Cached rasters of one diagram, by resolution bucket and display density.
 type RasterSlots = BTreeMap<(u16, i32), Raster>;
 
-/// Cached rasters by theme, then diagram id.
+/// Texture cache keyed theme → diagram id → `(bucket, density)`. Lookups borrow
+/// both strings, so the per-frame draw path allocates nothing; only a new id or
+/// a new bucket pays for an owned key.
 type RasterIndex = HashMap<&'static str, HashMap<String, RasterSlots>>;
 
 #[derive(Default)]
@@ -115,9 +114,10 @@ impl Rasters {
 
     /// Evict the Ready textures `id`/`theme` no longer needs at `density`: keep
     /// every bucket that is on screen (the inline diagram and the popup can
-    /// differ) plus one below each as the best-ready fallback; drop the rest.
-    /// `Pending` and `Failed` entries are markers, not GPU memory, and dropping
-    /// them would re-queue or retry the same work.
+    /// differ) plus one below each as the best-ready fallback, and drop
+    /// textures rasterized at another density. `Pending` and `Failed` entries
+    /// are markers, not GPU memory, and dropping them would re-queue or retry
+    /// the same work.
     fn prune(&mut self, id: &str, theme: Theme, buckets: &[u16], density: i32) {
         let Some(slots) = self
             .0
@@ -126,10 +126,13 @@ impl Rasters {
         else {
             return;
         };
+        // A Ready texture is kept only when it is at the density in use and its
+        // bucket is on screen (or one below). Textures rasterized for the
+        // density the window left are dead memory and go; `Pending`/`Failed`
+        // markers stay for every density, because dropping one re-queues work.
         slots.retain(|&(bucket, density_here), raster| {
-            density_here != density
-                || !matches!(raster, Raster::Ready(_))
-                || buckets.iter().any(|b| keep_bucket(*b, bucket))
+            !matches!(raster, Raster::Ready(_))
+                || (density_here == density && buckets.iter().any(|b| keep_bucket(*b, bucket)))
         });
     }
 
@@ -383,8 +386,7 @@ impl DiagramUi {
             .get(self.theme.as_str())
             .and_then(|by_id| by_id.get(id))
         {
-            let msg = msg.clone();
-            self.draw_error(ui, id, &msg);
+            self.draw_error(ui, id, msg);
             return;
         }
         match self.renderer.cached(id, self.theme) {
@@ -508,6 +510,9 @@ impl DiagramUi {
         match spawned {
             Ok(_) => self.active_workers += 1,
             Err(e) => {
+                // Nothing will report for this job, so drop its marker too: a
+                // leftover id keeps `poll` asking for a 100 ms repaint forever.
+                self.inflight.remove(&fail_id);
                 self.record_failure(fail_id, theme, format!("spawn render worker: {e}"));
             }
         }
@@ -1220,6 +1225,38 @@ mod tests {
                 (ctx.pixels_per_point() * 100.0).round() as i32
             ));
             assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
+        fn prune_drops_ready_textures_at_another_display_density() {
+            let ctx = egui::Context::default();
+            let texture = |name: &str| {
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::filled([1, 1], egui::Color32::RED),
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            let mut rasters = Rasters::default();
+            rasters.insert(
+                raster_key("abc", Theme::Light, 1, 1.0),
+                Raster::Ready(texture("old-density")),
+            );
+            rasters.insert(
+                raster_key("abc", Theme::Light, 1, 2.0),
+                Raster::Ready(texture("new-density")),
+            );
+            rasters.insert(raster_key("abc", Theme::Light, 3, 1.0), Raster::Pending);
+            rasters.prune("abc", Theme::Light, &[1], 200);
+            // The bucket on screen keeps its texture at the current density...
+            assert!(rasters.get(Theme::Light, "abc", 1, 200).is_some());
+            // ...the same bucket at the density the window left is evicted...
+            assert!(rasters.get(Theme::Light, "abc", 1, 100).is_none());
+            // ...and a queued marker is work, not memory, so it stays.
+            assert!(matches!(
+                rasters.get(Theme::Light, "abc", 3, 100),
+                Some(Raster::Pending)
+            ));
         }
 
         #[test]

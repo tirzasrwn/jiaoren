@@ -184,7 +184,10 @@ impl TocState {
                 .last()
                 .is_some_and(|&top| toc[i].level <= toc[top].level)
             {
-                end[stack.pop().unwrap_or(i)] = i;
+                // The condition just proved the stack is non-empty; a fallback
+                // here would silently write the wrong node.
+                let Some(top) = stack.pop() else { break };
+                end[top] = i;
             }
             stack.push(i);
         }

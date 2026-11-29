@@ -5,7 +5,7 @@ use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use crate::store::{self, CacheKind};
@@ -363,31 +363,25 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let group = child.id();
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("no stdout pipe"))?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("no stderr pipe"))?;
     // Drain both pipes concurrently so a chatty render cannot fill a pipe and
-    // deadlock the wait loop. Each reader reports over its own channel: a
-    // grandchild that escaped the process group can hold a pipe open after the
-    // kill, and joining such a reader would cost the caller its worker slot
-    // forever.
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let (err_tx, err_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = out_tx.send(buf);
-    });
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = err_tx.send(buf);
-    });
+    // deadlock the wait loop. Each reader appends into a shared buffer and
+    // signals completion: a grandchild that escaped the process group can hold
+    // a pipe open after the kill, and joining such a reader would cost the
+    // caller its worker slot forever.
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let (out_done, out_done_rx) = std::sync::mpsc::channel();
+    let (err_done, err_done_rx) = std::sync::mpsc::channel();
+    spawn_pipe_reader(stdout, Arc::clone(&out_buf), out_done);
+    spawn_pipe_reader(stderr, Arc::clone(&err_buf), err_done);
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let mut status = None;
@@ -415,10 +409,15 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The child is gone, so both pipes must reach EOF; the timeout only fires
-    // when something outside the group still holds one open.
-    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    // The child is gone, so both pipes must reach EOF; the deadline only fires
+    // when something outside the group still holds one open. One deadline
+    // covers both drains, and a drain that misses it still returns the bytes
+    // the reader captured.
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let _ = out_done_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+    let _ = err_done_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+    let stdout = take_buffer(&out_buf);
+    let stderr = take_buffer(&err_buf);
     if let Some(e) = error {
         return Err(e);
     }
@@ -434,6 +433,37 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         stdout,
         stderr,
     })
+}
+
+/// Read `pipe` to EOF into `sink`, then signal `done`. A pipe still held open
+/// when the caller gives up leaves whatever was read in `sink`, so a partial
+/// render keeps its output.
+fn spawn_pipe_reader(
+    mut pipe: impl Read + Send + 'static,
+    sink: Arc<Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut buf) = sink.lock() {
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+}
+
+/// Take what a pipe reader captured so far (all of it when it has finished).
+fn take_buffer(buf: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn clean_error(raw: &str) -> String {
@@ -2281,16 +2311,21 @@ mod tests {
             let _ = fs::remove_dir_all(&d);
         }
 
-        #[test]
-        fn a_pipe_held_by_an_escaped_grandchild_does_not_block_the_worker() {
+        /// `setsid` ships with util-linux, which every Linux target this app
+        /// builds for has; a missing one is a broken test host, not a skip.
+        #[cfg(target_os = "linux")]
+        fn require_setsid() {
             let made = Command::new("setsid")
                 .arg("true")
                 .status()
-                .is_ok_and(|s| s.success());
-            if !made {
-                eprintln!("setsid unavailable; skipping");
-                return;
-            }
+                .expect("setsid must be available on Linux");
+            assert!(made.success(), "setsid true failed: {made}");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_pipe_held_by_an_escaped_grandchild_does_not_block_the_worker() {
+            require_setsid();
             let mut cmd = Command::new("/bin/sh");
             // The escaped `setsid sleep` leaves the killed process group but
             // inherits stdout, so the pipe stays open after the kill.
@@ -2298,9 +2333,31 @@ mod tests {
             let start = Instant::now();
             let err = output_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            // One deadline covers both drains, so the wait stays near the grace.
             assert!(
-                start.elapsed() < Duration::from_secs(10),
+                start.elapsed() < PIPE_DRAIN_GRACE + Duration::from_secs(2),
                 "draining the pipes must be bounded, took {:?}",
+                start.elapsed()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn escaped_pipe_keeps_the_partial_output_and_stays_bounded() {
+            require_setsid();
+            // The shell exits 0 after printing, but the escaped sleep keeps
+            // stdout open: the drain must stop at the deadline and still return
+            // what the reader captured.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg("(setsid sleep 5 &) ; printf hello");
+            let start = Instant::now();
+            let out = output_with_timeout(&mut cmd, Duration::from_secs(5))
+                .expect("the shell itself exits 0");
+            assert!(out.status.success(), "status: {}", out.status);
+            assert_eq!(out.stdout, b"hello", "partial output must not be dropped");
+            assert!(
+                start.elapsed() < PIPE_DRAIN_GRACE + Duration::from_secs(2),
+                "one deadline, not one per pipe; took {:?}",
                 start.elapsed()
             );
         }
