@@ -129,7 +129,7 @@ fn spawn_diagram_download(
             ctx.request_repaint();
         };
         let result = ensure_chromium_with(&cache_dir, &mut send)
-            .map_err(|e| DownloadError::Chromium(e.to_string()))
+            .map_err(DownloadError::Chromium)
             .and_then(|path| {
                 let renderer = Renderer {
                     chromium: Some(path),
