@@ -156,12 +156,13 @@ pub fn load() -> Prefs {
 /// Persist `zoom`, `theme` and every remembered document position.
 /// Best effort: an unwritable database must never break the viewer.
 pub fn save(zoom: f32, theme: Theme, positions: &[(PathBuf, f32)]) {
-    let prefs = Prefs {
-        zoom,
-        theme: Some(theme),
+    // Build the owned state directly: going through `Prefs` would copy the
+    // position list twice for no benefit.
+    store::save_state(&State {
+        zoom: clamp_zoom(zoom),
+        theme: Some(theme.as_str().to_owned()),
         positions: positions.to_vec(),
-    };
-    store::save_state(&State::from(&prefs));
+    });
 }
 
 fn parse(text: &str) -> Prefs {
@@ -220,7 +221,9 @@ fn parse(text: &str) -> Prefs {
     }
     if let Some(entry) = legacy {
         if !prefs.positions.iter().any(|(path, _)| path == &entry.0) {
-            prefs.positions.push(entry);
+            // `positions` is most-recent-first and the legacy single-document
+            // keys describe the document that was open last.
+            prefs.positions.insert(0, entry);
         }
     }
     prefs
@@ -264,14 +267,27 @@ mod tests {
     }
 
     #[test]
-    fn state_conversion_clamps_zoom_and_drops_unknown_theme() {
+    fn state_conversion_clamps_an_out_of_range_zoom() {
         let prefs = Prefs::from(State {
             zoom: MAX_ZOOM * 10.0,
-            theme: Some("sepia".into()),
+            theme: None,
             positions: Vec::new(),
         });
         assert_eq!(prefs.zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn state_conversion_drops_an_unknown_theme() {
+        let prefs = Prefs::from(State {
+            zoom: 1.0,
+            theme: Some("sepia".into()),
+            positions: Vec::new(),
+        });
         assert_eq!(prefs.theme, None);
+    }
+
+    #[test]
+    fn state_conversion_replaces_a_non_finite_zoom_with_one() {
         let prefs = Prefs::from(State {
             zoom: f32::NAN,
             theme: None,
@@ -323,6 +339,15 @@ mod tests {
         assert_eq!(
             prefs.resume_scroll(std::path::Path::new("/tmp/notes.md")),
             Some(42.0)
+        );
+    }
+
+    #[test]
+    fn legacy_single_document_keys_become_the_most_recent_position() {
+        let prefs = parse("pos = 5 /tmp/older.md\nlast_path = /tmp/newest.md\nlast_scroll = 9\n");
+        assert_eq!(
+            prefs.positions.first(),
+            Some(&(PathBuf::from("/tmp/newest.md"), 9.0))
         );
     }
 
