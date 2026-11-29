@@ -1115,12 +1115,8 @@ impl Marker {
             Marker::Bullet => "•".to_string(),
             Marker::Hollow => "○".to_string(),
             Marker::Number(n, delim) => format!("{n}{delim}"),
-            Marker::Task(true, ordered) | Marker::Task(false, ordered) => {
-                let boxed = if matches!(self, Marker::Task(true, _)) {
-                    "☑"
-                } else {
-                    "☐"
-                };
+            Marker::Task(done, ordered) => {
+                let boxed = if done { "☑" } else { "☐" };
                 match ordered {
                     Some((n, d)) => format!("{n}{d} {boxed}"),
                     None => boxed.to_string(),
@@ -1140,8 +1136,11 @@ pub fn list_indent(depth: u8, space_width: f32) -> f32 {
 /// testing. `start`/`len` are char offsets in the block's recorded text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CharSpan {
+    /// Char offset of the fragment in the block's recorded text.
     pub start: usize,
+    /// Length of the fragment in chars.
     pub len: usize,
+    /// Screen rect the fragment was painted into.
     pub rect: Rect,
 }
 
@@ -1149,8 +1148,11 @@ pub struct CharSpan {
 /// for selection hit testing.
 #[derive(Clone, Debug)]
 pub struct PaintedBlock {
+    /// Height of the painted rows, excluding any trailing gap.
     pub height: f32,
+    /// Screen rect the block was painted into.
     pub rect: Rect,
+    /// Char map for selection hit testing, one entry per painted fragment.
     pub chars: Vec<CharSpan>,
     /// Link rects: pressing these must not start a text selection.
     pub interactives: Vec<Rect>,
@@ -1772,8 +1774,14 @@ fn paint_code_background(ui: &egui::Ui, painter: &egui::Painter, pos: Pos2, frag
 /// Schemes a link may copy to the clipboard. Everything else (javascript:,
 /// data:, file:, relative paths, bare anchors) stays inert text.
 pub(crate) fn link_is_safe(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    let url = url.trim();
+    // Prefix compare, no lowercased copy: this runs per link fragment per frame.
+    ["https://", "http://", "mailto:"]
+        .into_iter()
+        .any(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        })
 }
 
 /// One-frame handoff: a link click asked for the `link copied` status chip.
