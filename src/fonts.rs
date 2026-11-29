@@ -585,7 +585,14 @@ mod tests {
 
         #[test]
         fn install_face_moves_a_valid_face_into_place() {
+            let _guard = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dir = temp_dir("face-ok");
+            // `install_face` records the artifact, so the store must be pointed
+            // at a throwaway database: a test run never writes the real index.
+            let data = temp_dir("face-ok-data");
+            let _data_home = EnvVar::set("XDG_DATA_HOME", &data);
             let tmp = dir.join("face.dl");
             let bytes = fake_face();
             std::fs::write(&tmp, &bytes).unwrap();
@@ -593,6 +600,7 @@ mod tests {
             install_face(&dir, &tmp, &dest).unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), bytes);
             let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&data);
         }
 
         #[test]
