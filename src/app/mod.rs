@@ -3,6 +3,7 @@
 //! code, images and paragraphs.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
@@ -61,12 +62,123 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Worker threads a render pool may run at once. Diagram renders gate new
+/// content and raster/decode work follows, so both pools share the same small
+/// cap: a document's worth of diagrams must not become a process per diagram.
+pub(crate) const MAX_WORKERS: usize = 4;
+
 /// Run a worker body, turning a panic into an error result so the caller's
 /// `active_workers` and `pending` bookkeeping always settles. `label` names the
 /// failed job in the message ("decode panicked", "raster panicked", ...).
 pub(crate) fn catch_worker<T>(label: &'static str, f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| format!("{label} panicked"))
+}
+
+/// Install the best FiraCode available (override, cache, system, egui defaults)
+/// and, on a fresh cache, start the background download so the window still
+/// opens immediately. Returns the receiver the frame loop polls while it runs.
+fn install_fonts(
+    ctx: &egui::Context,
+    cache_root: &Path,
+) -> Option<mpsc::Receiver<crate::fonts::FontMsg>> {
+    let download = crate::fonts::download_needed(cache_root);
+    match crate::fonts::preferred(cache_root) {
+        Some(defs) => ctx.set_fonts(defs),
+        // No FiraCode anywhere yet: the window still has to open (and draw bold
+        // runs) while the download runs in the background.
+        None => ctx.set_fonts(crate::fonts::placeholder_defs()),
+    }
+    if !download {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let root = cache_root.to_path_buf();
+    std::thread::spawn(move || {
+        let mut send = |pct| {
+            let _ = tx.send(crate::fonts::FontMsg::Progress(pct));
+        };
+        // One retry covers a dropped connection or a truncated body; curl itself
+        // already retries transient network errors.
+        let mut result = crate::fonts::download_cached(&root, &mut send);
+        if result.is_err() {
+            std::thread::sleep(Duration::from_secs(1));
+            send(0);
+            result = crate::fonts::download_cached(&root, &mut send);
+        }
+        let _ = tx.send(crate::fonts::FontMsg::Done(result));
+    });
+    Some(rx)
+}
+
+/// Start the first-run Chromium and mermaid.js install on a worker so the
+/// window opens immediately; the same status line reports its progress and
+/// diagram work waits for it.
+fn spawn_diagram_download(
+    ctx: &egui::Context,
+    cache_dir: &Path,
+    mermaid_js: &Path,
+) -> mpsc::Receiver<DownloadMsg> {
+    let (tx, rx) = mpsc::channel();
+    let cache_dir = cache_dir.to_path_buf();
+    let mermaid_js = mermaid_js.to_path_buf();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut send = |text: &str| {
+            let _ = tx.send(DownloadMsg::Status(text.to_string()));
+            ctx.request_repaint();
+        };
+        let result = ensure_chromium_with(&cache_dir, &mut send)
+            .map_err(|e| DownloadError::Chromium(e.to_string()))
+            .and_then(|path| {
+                let renderer = Renderer {
+                    chromium: Some(path),
+                    mermaid_js,
+                    cache_dir,
+                    validated: std::sync::OnceLock::new(),
+                };
+                renderer
+                    .ensure_mermaid_js_with(&mut send)
+                    .map_err(|e| DownloadError::MermaidJs(e.to_string()))
+            });
+        let _ = tx.send(DownloadMsg::Done(result));
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Install the folder watcher for `dir`. A platform without one yields `None`
+/// for both halves and the app falls back to polling the mtime.
+fn watch_document(
+    ctx: &egui::Context,
+    dir: &Path,
+) -> (
+    Option<notify::RecommendedWatcher>,
+    Option<mpsc::Receiver<notify::Event>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let watch_ctx = ctx.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            // Wake the UI only for real changes, not our own read events.
+            if !matches!(ev.kind, notify::EventKind::Access(_)) {
+                let _ = tx.send(ev);
+                watch_ctx.request_repaint();
+            }
+        }
+    })
+    .ok();
+    let watch_rx = match watcher.as_mut() {
+        Some(w) => match w.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => Some(rx),
+            Err(_) => {
+                watcher = None;
+                None
+            }
+        },
+        None => None,
+    };
+    (watcher, watch_rx)
 }
 
 /// Apply the app theme to egui so the window chrome and the mermaid renders
@@ -112,6 +224,16 @@ fn size_changed_repaint(
     }
     *last = Some(size);
     changed
+}
+
+/// Which overlay owns the keyboard this frame. Passed as one value so the key
+/// router cannot be called with the flags in a different order.
+#[derive(Clone, Copy, Default)]
+struct Overlays {
+    popup: bool,
+    prompt: bool,
+    help: bool,
+    toc: bool,
 }
 
 /// Whether this frame's keys reach the document action path. The search prompt,
@@ -184,6 +306,26 @@ fn download_banner(err: &DownloadError) -> String {
         }
         DownloadError::MermaidJs(e) => {
             format!("warning: mermaid.js download failed — mermaid diagrams will not render ({e})")
+        }
+    }
+}
+
+/// Apply a finished first-run download to the diagram gate and say what the
+/// banner must show. Success is the only thing that opens the gate; a failure
+/// keeps it shut with the reason painted in every diagram, so a visible diagram
+/// never queues a render that retries the download.
+fn apply_download_result(
+    diagrams: &mut DiagramUi,
+    result: Result<(), DownloadError>,
+) -> Result<(), DownloadError> {
+    match result {
+        Ok(()) => {
+            diagrams.open_gate();
+            Ok(())
+        }
+        Err(err) => {
+            diagrams.downloads_failed(download_failure_reason(&err));
+            Err(err)
         }
     }
 }
@@ -358,9 +500,19 @@ fn open_external(url: &str) -> std::io::Result<()> {
     ))
 }
 
-/// Status text shown while the first-run font download runs.
+/// Status text shown while the first-run font download runs. Test-only: the
+/// app writes into [`App::status_line`] through [`push_font_progress`].
+#[cfg(test)]
 fn font_progress_text(pct: u8) -> String {
-    format!("Downloading FiraCode font… {pct}% (first run only)")
+    let mut out = String::new();
+    push_font_progress(&mut out, pct);
+    out
+}
+
+/// [`font_progress_text`] into a caller-owned buffer, for the per-frame status
+/// line.
+fn push_font_progress(buf: &mut String, pct: u8) {
+    let _ = write!(buf, "Downloading FiraCode font… {pct}% (first run only)");
 }
 
 /// Failure line, naming whatever font the window actually kept.
@@ -426,7 +578,7 @@ fn show_progress(ctx: &egui::Context, text: &str) {
 /// Plain bottom-left `/query` line: monospace, on the same solid chip as the
 /// status so it stays legible over the document, with a blinking block cursor
 /// at the end and the query tail shown when the line is longer than the window.
-fn prompt_area(ctx: &egui::Context, text: String) {
+fn prompt_area(ctx: &egui::Context, text: &str) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("jiaoren-search-line"))
         .order(egui::Order::Middle)
@@ -453,12 +605,12 @@ fn prompt_area(ctx: &egui::Context, text: String) {
                     // the query tail, so the caret at the end stays visible.
                     let (prefix, body) = match text.strip_prefix('/') {
                         Some(body) => ("/", body),
-                        None => ("", text.as_str()),
+                        None => ("", text),
                     };
-                    let shown = format!(
-                        "{prefix}{}",
-                        tail_within(body, max_width - measure(prefix), &measure)
-                    );
+                    let tail = tail_within(body, max_width - measure(prefix), &measure);
+                    let mut shown = String::with_capacity(prefix.len() + tail.len());
+                    shown.push_str(prefix);
+                    shown.push_str(&tail);
                     // A block cursor after the query, blinking like a terminal.
                     let cell = measure("M");
                     let line = ui.add(
@@ -816,6 +968,9 @@ pub(crate) struct App {
     download_status: Option<String>,
     /// Debounced disk write for the in-memory prefs.
     prefs_save: crate::prefs::SaveDebounce,
+    /// Reused buffer for the per-frame status/progress chip, so a steady view
+    /// allocates nothing to draw its own status line.
+    status_line: String,
 }
 
 impl App {
@@ -841,84 +996,30 @@ impl App {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let restore_scroll = prefs.resume_scroll(&path);
         let positions = prefs.positions;
-        // A cached FiraCode is installed before the first frame. On a fresh
-        // cache, start with the system font (or egui's defaults) and download
-        // in the background so the window still opens immediately.
+        // A cached FiraCode is installed before the first frame; on a fresh cache
+        // the window opens on the fallback font and the download runs behind it.
         let cache_root = crate::mermaid::cache_root();
         crate::fonts::prune(&cache_root);
-        // Documented order: override, cache, system, egui defaults. On a fresh
-        // cache, start with the system font (or egui's defaults) and download
-        // in the background so the window still opens immediately.
-        let download = crate::fonts::download_needed(&cache_root);
-        match crate::fonts::preferred(&cache_root) {
-            Some(defs) => ctx.set_fonts(defs),
-            // No FiraCode anywhere yet: the window still has to open (and draw
-            // bold runs) while the download runs in the background.
-            None => ctx.set_fonts(crate::fonts::placeholder_defs()),
-        }
-        let mut font_rx = None;
-        if download {
-            let (tx, rx) = mpsc::channel();
-            let root = cache_root.clone();
-            std::thread::spawn(move || {
-                let mut send = |pct| {
-                    let _ = tx.send(crate::fonts::FontMsg::Progress(pct));
-                };
-                // One retry covers a dropped connection or a truncated body;
-                // curl itself already retries transient network errors.
-                let mut result = crate::fonts::download_cached(&root, &mut send);
-                if result.is_err() {
-                    std::thread::sleep(Duration::from_secs(1));
-                    send(0);
-                    result = crate::fonts::download_cached(&root, &mut send);
-                }
-                let _ = tx.send(crate::fonts::FontMsg::Done(result));
-            });
-            font_rx = Some(rx);
-        }
+        let font_rx = install_fonts(ctx, &cache_root);
         apply_theme(ctx, theme);
         let renderer = Renderer::new();
         // A deleted or first-run database is repopulated from the cache files;
         // the files stay authoritative and a failed store call is a no-op.
         crate::store::rebuild_cache_index(&cache_root);
-        // First-run Chromium and mermaid.js downloads run in the background so
-        // the window opens immediately and the same status line that reports
-        // font progress also reports these. Diagram work waits for them.
-        let (download_tx, download_rx) = mpsc::channel();
-        let download_cache = renderer.cache_dir.clone();
-        let download_js = renderer.mermaid_js.clone();
-        let download_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let mut send = |text: &str| {
-                let _ = download_tx.send(DownloadMsg::Status(text.to_string()));
-                download_ctx.request_repaint();
-            };
-            let result = ensure_chromium_with(&download_cache, &mut send)
-                .map_err(|e| DownloadError::Chromium(e.to_string()))
-                .and_then(|path| {
-                    let renderer = Renderer {
-                        chromium: Some(path),
-                        mermaid_js: download_js,
-                        cache_dir: download_cache.clone(),
-                    };
-                    renderer
-                        .ensure_mermaid_js_with(&mut send)
-                        .map_err(|e| DownloadError::MermaidJs(e.to_string()))
-                });
-            let _ = download_tx.send(DownloadMsg::Done(result));
-            download_ctx.request_repaint();
-        });
+        let download_rx = spawn_diagram_download(ctx, &renderer.cache_dir, &renderer.mermaid_js);
+        // `renderer` is dead after this: move its fields instead of cloning them.
         let shared = Arc::new(Renderer {
-            chromium: renderer.chromium.clone(),
-            mermaid_js: renderer.mermaid_js.clone(),
-            cache_dir: renderer.cache_dir.clone(),
+            chromium: renderer.chromium,
+            mermaid_js: renderer.mermaid_js,
+            cache_dir: renderer.cache_dir,
+            validated: std::sync::OnceLock::new(),
         });
 
         let prepared = prepare(&text, parent_dir(&path));
 
         let diagrams = {
             let mut diagrams = DiagramUi::new(shared, prepared.diagrams.clone(), theme);
-            diagrams.set_ready(false);
+            diagrams.hold_gate();
             Rc::new(RefCell::new(diagrams))
         };
         let tables = Rc::new(RefCell::new(TableUi::new(prepared.tables.clone())));
@@ -954,29 +1055,7 @@ impl App {
             })
         };
 
-        let dir = parent_dir(&path).to_path_buf();
-        let (tx, rx) = mpsc::channel();
-        let watch_ctx = ctx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                // Wake the UI only for real changes, not our own read events.
-                if !matches!(ev.kind, notify::EventKind::Access(_)) {
-                    let _ = tx.send(ev);
-                    watch_ctx.request_repaint();
-                }
-            }
-        })
-        .ok();
-        let watch_rx = match watcher.as_mut() {
-            Some(w) => match w.watch(&dir, RecursiveMode::NonRecursive) {
-                Ok(()) => Some(rx),
-                Err(_) => {
-                    watcher = None;
-                    None
-                }
-            },
-            None => None,
-        };
+        let (watcher, watch_rx) = watch_document(ctx, parent_dir(&path));
         let last_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
 
         App {
@@ -1033,6 +1112,7 @@ impl App {
             download_rx: Some(download_rx),
             download_status: None,
             prefs_save: crate::prefs::SaveDebounce::default(),
+            status_line: String::new(),
         }
     }
 
@@ -1233,22 +1313,17 @@ impl App {
             let had_progress = self.download_status.is_some();
             self.download_rx = None;
             self.download_status = None;
-            match result {
+            let applied = {
+                let mut diagrams = self.diagrams.borrow_mut();
+                apply_download_result(&mut diagrams, result)
+            };
+            match applied {
                 Ok(()) => {
-                    // Only a successful download opens the diagram gate.
-                    self.diagrams.borrow_mut().set_ready(true);
                     if had_progress && self.font_rx.is_none() {
                         self.set_status("downloads ready");
                     }
                 }
-                Err(err) => {
-                    // Keep diagrams gated: a visible diagram must show this
-                    // reason, not queue a render that retries the download.
-                    self.diagrams
-                        .borrow_mut()
-                        .downloads_failed(download_failure_reason(&err));
-                    self.download_error = Some(err);
-                }
+                Err(err) => self.download_error = Some(err),
             }
             ctx.request_repaint();
         }
@@ -1270,11 +1345,17 @@ impl App {
             self.scroll_max.y,
             self.pad.map_or(0.0, |p| p.y),
         ) {
-            show_progress(ctx, &format!("{pct}%"));
+            self.status_line.clear();
+            let _ = write!(self.status_line, "{pct}%");
+            show_progress(ctx, &self.status_line);
         }
         if self.search.borrow().is_open() {
-            let line = format!("/{}", self.search.borrow().query());
-            prompt_area(ctx, line);
+            // One reused buffer: the command line is drawn every frame while the
+            // prompt is open, and a fresh `format!` per frame is pure waste.
+            self.status_line.clear();
+            self.status_line.push('/');
+            self.status_line.push_str(self.search.borrow().query());
+            prompt_area(ctx, &self.status_line);
             return;
         }
         if let Some(text) = self.search.borrow().state.status_text() {
@@ -1284,15 +1365,19 @@ impl App {
         // Active downloads beat transient clipboard/ready messages: the user
         // should always see a running download's percentage.
         if let Some(text) = &self.download_status {
-            let line = match self.font_progress {
-                Some(pct) => format!("{text} · {}", font_progress_text(pct)),
-                None => text.clone(),
-            };
-            show_status(ctx, &line);
+            self.status_line.clear();
+            self.status_line.push_str(text);
+            if let Some(pct) = self.font_progress {
+                self.status_line.push_str(" · ");
+                push_font_progress(&mut self.status_line, pct);
+            }
+            show_status(ctx, &self.status_line);
             return;
         }
         if let Some(pct) = self.font_progress {
-            show_status(ctx, &font_progress_text(pct));
+            self.status_line.clear();
+            push_font_progress(&mut self.status_line, pct);
+            show_status(ctx, &self.status_line);
             return;
         }
         if let Some(status) = &self.status {
@@ -1643,181 +1728,31 @@ impl App {
             }
         }
     }
-}
-
-/// Arm the frame that runs the debounced prefs write.
-fn arm_prefs_save(ctx: &egui::Context) {
-    ctx.request_repaint_after(crate::prefs::SAVE_DELAY);
-}
-
-impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.remember_position();
-        if self.prefs_save.flush() {
-            self.persist_prefs();
-        }
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_downloads(ctx);
-        self.prefs_tick(ctx);
-        self.diagrams.borrow_mut().poll(ctx);
-        self.images.borrow_mut().poll(ctx);
-        self.watch_tick(ctx);
-        if let Some(rx) = self.font_rx.take() {
-            let mut done = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(crate::fonts::FontMsg::Progress(pct)) => self.font_progress = Some(pct),
-                    Ok(crate::fonts::FontMsg::Done(Ok(defs))) => {
-                        ctx.set_fonts(defs);
-                        // `set_fonts` takes effect on the next pass; ask for it
-                        // or the swap waits for the next input event.
-                        ctx.request_repaint();
-                        if self.font_progress.take().is_some() && self.download_rx.is_none() {
-                            // Fast downloads can finish before the first frame;
-                            // leave a visible confirmation once nothing else is
-                            // still downloading.
-                            self.set_status("font ready");
-                        }
-                        done = true;
-                        break;
-                    }
-                    Ok(crate::fonts::FontMsg::Done(Err(e))) => {
-                        // Another jr instance may have finished the cache while
-                        // this download failed; prefer that over a scary status.
-                        if let Some(defs) = crate::fonts::cached(&crate::mermaid::cache_root()) {
-                            ctx.set_fonts(defs);
-                            self.set_status("font ready");
-                        } else {
-                            eprintln!("font download failed: {e}");
-                            self.set_status_for(
-                                format!("font download failed: {e}; using the system font"),
-                                Duration::from_secs(8),
-                            );
-                        }
-                        self.font_progress = None;
-                        done = true;
-                        ctx.request_repaint();
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        // The worker died without a verdict: same fallback, and
-                        // no 100 ms repaint loop forever.
-                        self.font_progress = None;
-                        done = true;
-                        self.set_status(font_failure_status());
-                        ctx.request_repaint();
-                        break;
-                    }
-                }
-            }
-            if !done {
-                self.font_rx = Some(rx);
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // A resize exposes a band egui may leave black until some later event.
-        // Record the root size and, on a change, ask for the pass that fills it.
-        size_changed_repaint(ui.ctx(), &mut self.last_view_size, ui.available_size());
+    /// A link clicked last frame asked for a heading anchor: jump to the heading
+    /// that owns the slug, remembering where the reader was.
+    fn jump_to_clicked_anchor(&mut self, ctx: &egui::Context) {
         // A link clicked last frame asked for a heading anchor.
-        if let Some(slug) = ui
-            .ctx()
-            .data_mut(|d| d.remove_temp::<String>(egui::Id::new("jiaoren-anchor")))
+        if let Some(slug) =
+            ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("jiaoren-anchor")))
         {
             if let Some(block) = self.search.borrow().anchor_block(&anchor_key(&slug)) {
                 self.jumps.record(self.scroll_y);
                 self.jump_to = Some(block);
-                ui.ctx().request_repaint();
+                ctx.request_repaint();
             }
         }
-        // Keep egui's window chrome and the mermaid renders on one theme.
-        if self.applied_theme != Some(self.theme) {
-            apply_theme(ui.ctx(), self.theme);
-            self.applied_theme = Some(self.theme);
-        }
-        // The popup owns the keyboard and the wheel while it is open; the
-        // document behind it must not scroll or react to `t`, `r`, `q`, `0`.
-        let popup_open =
-            self.diagrams.borrow().popup.is_some() || self.images.borrow().popup.is_some();
-        let (mut popup_closed_at, popup_closed_with_ctrl) = {
-            let d = self.diagrams.borrow();
-            let i = self.images.borrow();
-            let closed = match (d.popup_closed_at, i.popup_closed_at) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            (closed, d.popup_closed_with_ctrl || i.popup_closed_with_ctrl)
-        };
-        // Turn this frame's key presses into viewer actions.
-        let now = Instant::now();
-        let input_time = ui.input(|i| i.time);
-        // Ctrl holds one Ctrl+C decision: autorepeats arrive as bare Copy
-        // events with no repeat flag, so re-arm only after Ctrl is released.
-        self.copy_guard
-            .observe_modifiers(ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
-        // X autorepeat starts after ~660 ms, outlasting the 0.30 s guard, so
-        // keep the guard alive while the Ctrl that closed a popup is held.
-        // After release the normal 0.30 s window applies.
-        if popup_closed_with_ctrl {
-            if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
-                self.diagrams.borrow_mut().popup_closed_at = Some(input_time);
-                self.images.borrow_mut().popup_closed_at = Some(input_time);
-                popup_closed_at = Some(input_time);
-            } else {
-                self.diagrams.borrow_mut().popup_closed_with_ctrl = false;
-                self.images.borrow_mut().popup_closed_with_ctrl = false;
-            }
-        }
-        let suppress_quit = quit_suppressed(input_time, popup_closed_at);
-        let prompt_open = self.search.borrow().is_open();
-        // The `?` overlay owns the keyboard while it is up: Esc, `q`, `?`, Ctrl+C
-        // or a click closes it and every other key is dropped, so no stray key
-        // can scroll or quit from behind a help screen. Snapshotted before the
-        // close so the closing press is swallowed too instead of toggling the
-        // overlay back on.
-        let help_open = self.keys_help;
-        if help_open {
-            let close = ui.input(|i| {
-                i.key_pressed(egui::Key::Escape)
-                    || i.key_pressed(egui::Key::Questionmark)
-                    || i.key_pressed(egui::Key::Q)
-                    // Ctrl+C reaches winit as `Copy`; accept either form.
-                    || (i.key_pressed(egui::Key::C) && (i.modifiers.ctrl || i.modifiers.command))
-                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
-                    || i.pointer.primary_pressed()
-            });
-            if close {
-                self.keys_help = false;
-                ui.ctx().request_repaint();
-            }
-        }
-        // Tab index overlay: its own keys, swallowed like the help screen.
-        let toc_open = self.toc.open;
-        if toc_open && !help_open {
-            self.toc_input(ui);
-        }
-        // Pointer selection runs before the scroll area so a press on text can
-        // suppress drag-panning in the same frame.
-        if !popup_open && !prompt_open && !help_open && !toc_open {
-            self.process_selection(ui);
-        }
-        // If a release/focus-loss happened while the prompt/popup blocked the
-        // pointer path, do not keep SelectArea drag-panning disabled.
-        if !ui.input(|i| i.pointer.primary_down()) {
-            // A missed release must also stop edge auto-scroll, or the document
-            // keeps scrolling (and repainting) under whatever is open.
-            self.autoscroll = 0.0;
-            let mut s = self.search.borrow_mut();
-            if s.selection.dragging {
-                s.selection.dragging = false;
-                self.select_press = None;
-            }
-        }
+    }
+
+    /// Turn this frame's key presses into viewer actions. The prompt, the help
+    /// overlay, the index and the popups each own the keyboard for the frame,
+    /// so the routing order here is the keyboard model.
+    fn handle_keys(
+        &mut self,
+        ui: &egui::Ui,
+        overlays: Overlays,
+        suppress_quit: bool,
+        now: Instant,
+    ) -> Vec<Action> {
         let mut acts: Vec<Action> = Vec::new();
         // Edge auto-scroll moves the document under a held selection drag; the
         // scroll area clamps the target to the content range.
@@ -1836,7 +1771,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
         }
-        if !popup_open && prompt_open && !help_open {
+        if !overlays.popup && overlays.prompt && !overlays.help {
             // Raw vim-style input: no widget, no focus. Events are consumed in
             // order and stop at Enter; later text cannot join the pattern.
             let batch = ui.input(|i| read_search_batch(&i.events));
@@ -1904,13 +1839,14 @@ impl eframe::App for App {
                     }
                 }
             }
-        } else if popup_open {
+        } else if overlays.popup {
             // The overlay owns the keys, but the theme it draws with can still
             // be switched with `t`.
             if ui.input(|i| overlay_theme_toggle(&i.events)) {
                 acts.push(Action::ToggleTheme);
             }
-        } else if document_takes_keys(popup_open, prompt_open, help_open, toc_open) {
+        } else if document_takes_keys(overlays.popup, overlays.prompt, overlays.help, overlays.toc)
+        {
             // Once `/` opens the prompt in this batch, later keys are text for
             // the prompt, not viewer actions (`q`, `t`, `n`, …).
             let mut search_opened = false;
@@ -1963,7 +1899,12 @@ impl eframe::App for App {
                 }
             });
         }
-        let page_h = ui.available_height();
+        acts
+    }
+
+    /// Run this frame's viewer actions in key order. `page_h` is the viewport
+    /// height captured before the document is laid out.
+    fn apply_actions(&mut self, ui: &egui::Ui, acts: Vec<Action>, page_h: f32) {
         let mut cancel_done = false;
         for act in acts {
             if act == Action::CancelOrQuit {
@@ -2097,13 +2038,11 @@ impl eframe::App for App {
                 Action::Quit => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
-        {
-            let mut d = self.diagrams.borrow_mut();
-            d.theme = self.theme;
-            d.zoom = self.zoom;
-            d.scroll_y = self.scroll_y;
-        }
+    }
 
+    /// Lay out and paint the document, returning the reading-column width the
+    /// overlays reuse. Also folds this frame's scroll result back into `self`.
+    fn draw_document(&mut self, ui: &mut egui::Ui, popup_open: bool) -> f32 {
         // The reading column this frame, reused by the popup after the document.
         let mut column = 0.0;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -2273,6 +2212,19 @@ impl eframe::App for App {
             // Hand the per-frame map back so the next frame can reuse it.
             std::mem::swap(&mut ui.style_mut().text_styles, &mut self.styles);
         });
+
+        column
+    }
+
+    /// Paint everything above the document, then the status line and the final
+    /// cursor. Drawn after the document so an overlay sits above it.
+    fn draw_overlays(
+        &mut self,
+        ui: &mut egui::Ui,
+        popup_open: bool,
+        prompt_open: bool,
+        column: f32,
+    ) {
         // Drawn last so the foreground overlay sits above the document. Images
         // and diagrams never share the overlay: whichever opened clears the
         // other. A click on an image closes a stale diagram popup, and vice
@@ -2334,6 +2286,190 @@ impl eframe::App for App {
                 ui.ctx().output_mut(|o| o.cursor_icon = cursor);
             }
         }
+    }
+}
+
+/// Arm the frame that runs the debounced prefs write.
+fn arm_prefs_save(ctx: &egui::Context) {
+    ctx.request_repaint_after(crate::prefs::SAVE_DELAY);
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remember_position();
+        if self.prefs_save.flush() {
+            self.persist_prefs();
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_downloads(ctx);
+        self.prefs_tick(ctx);
+        self.diagrams.borrow_mut().poll(ctx);
+        self.images.borrow_mut().poll(ctx);
+        self.watch_tick(ctx);
+        if let Some(rx) = self.font_rx.take() {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::fonts::FontMsg::Progress(pct)) => self.font_progress = Some(pct),
+                    Ok(crate::fonts::FontMsg::Done(Ok(defs))) => {
+                        ctx.set_fonts(defs);
+                        // `set_fonts` takes effect on the next pass; ask for it
+                        // or the swap waits for the next input event.
+                        ctx.request_repaint();
+                        if self.font_progress.take().is_some() && self.download_rx.is_none() {
+                            // Fast downloads can finish before the first frame;
+                            // leave a visible confirmation once nothing else is
+                            // still downloading.
+                            self.set_status("font ready");
+                        }
+                        done = true;
+                        break;
+                    }
+                    Ok(crate::fonts::FontMsg::Done(Err(e))) => {
+                        // Another jr instance may have finished the cache while
+                        // this download failed; prefer that over a scary status.
+                        if let Some(defs) = crate::fonts::cached(&crate::mermaid::cache_root()) {
+                            ctx.set_fonts(defs);
+                            self.set_status("font ready");
+                        } else {
+                            eprintln!("font download failed: {e}");
+                            self.set_status_for(
+                                format!("font download failed: {e}; using the system font"),
+                                Duration::from_secs(8),
+                            );
+                        }
+                        self.font_progress = None;
+                        done = true;
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // The worker died without a verdict: same fallback, and
+                        // no 100 ms repaint loop forever.
+                        self.font_progress = None;
+                        done = true;
+                        self.set_status(font_failure_status());
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+            }
+            if !done {
+                self.font_rx = Some(rx);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // A resize exposes a band egui may leave black until some later event.
+        // Record the root size and, on a change, ask for the pass that fills it.
+        size_changed_repaint(ui.ctx(), &mut self.last_view_size, ui.available_size());
+        self.jump_to_clicked_anchor(ui.ctx());
+        // Keep egui's window chrome and the mermaid renders on one theme.
+        if self.applied_theme != Some(self.theme) {
+            apply_theme(ui.ctx(), self.theme);
+            self.applied_theme = Some(self.theme);
+        }
+        // The popup owns the keyboard and the wheel while it is open; the
+        // document behind it must not scroll or react to `t`, `r`, `q`, `0`.
+        let popup_open =
+            self.diagrams.borrow().popup.is_some() || self.images.borrow().popup.is_some();
+        let (mut popup_closed_at, popup_closed_with_ctrl) = {
+            let d = self.diagrams.borrow();
+            let i = self.images.borrow();
+            let closed = match (d.popup_closed_at, i.popup_closed_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            (closed, d.popup_closed_with_ctrl || i.popup_closed_with_ctrl)
+        };
+        // Turn this frame's key presses into viewer actions.
+        let now = Instant::now();
+        let input_time = ui.input(|i| i.time);
+        // Ctrl holds one Ctrl+C decision: autorepeats arrive as bare Copy
+        // events with no repeat flag, so re-arm only after Ctrl is released.
+        self.copy_guard
+            .observe_modifiers(ui.input(|i| i.modifiers.ctrl || i.modifiers.command));
+        // X autorepeat starts after ~660 ms, outlasting the 0.30 s guard, so
+        // keep the guard alive while the Ctrl that closed a popup is held.
+        // After release the normal 0.30 s window applies.
+        if popup_closed_with_ctrl {
+            if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                self.diagrams.borrow_mut().popup_closed_at = Some(input_time);
+                self.images.borrow_mut().popup_closed_at = Some(input_time);
+                popup_closed_at = Some(input_time);
+            } else {
+                self.diagrams.borrow_mut().popup_closed_with_ctrl = false;
+                self.images.borrow_mut().popup_closed_with_ctrl = false;
+            }
+        }
+        let suppress_quit = quit_suppressed(input_time, popup_closed_at);
+        let prompt_open = self.search.borrow().is_open();
+        // The `?` overlay owns the keyboard while it is up: Esc, `q`, `?`, Ctrl+C
+        // or a click closes it and every other key is dropped, so no stray key
+        // can scroll or quit from behind a help screen. Snapshotted before the
+        // close so the closing press is swallowed too instead of toggling the
+        // overlay back on.
+        let help_open = self.keys_help;
+        if help_open {
+            let close = ui.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || i.key_pressed(egui::Key::Questionmark)
+                    || i.key_pressed(egui::Key::Q)
+                    // Ctrl+C reaches winit as `Copy`; accept either form.
+                    || (i.key_pressed(egui::Key::C) && (i.modifiers.ctrl || i.modifiers.command))
+                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                    || i.pointer.primary_pressed()
+            });
+            if close {
+                self.keys_help = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        // Tab index overlay: its own keys, swallowed like the help screen.
+        let toc_open = self.toc.open;
+        if toc_open && !help_open {
+            self.toc_input(ui);
+        }
+        // Pointer selection runs before the scroll area so a press on text can
+        // suppress drag-panning in the same frame.
+        if !popup_open && !prompt_open && !help_open && !toc_open {
+            self.process_selection(ui);
+        }
+        // If a release/focus-loss happened while the prompt/popup blocked the
+        // pointer path, do not keep SelectArea drag-panning disabled.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            // A missed release must also stop edge auto-scroll, or the document
+            // keeps scrolling (and repainting) under whatever is open.
+            self.autoscroll = 0.0;
+            let mut s = self.search.borrow_mut();
+            if s.selection.dragging {
+                s.selection.dragging = false;
+                self.select_press = None;
+            }
+        }
+        let overlays = Overlays {
+            popup: popup_open,
+            prompt: prompt_open,
+            help: help_open,
+            toc: toc_open,
+        };
+        let acts = self.handle_keys(ui, overlays, suppress_quit, now);
+        let page_h = ui.available_height();
+        self.apply_actions(ui, acts, page_h);
+        {
+            let mut d = self.diagrams.borrow_mut();
+            d.theme = self.theme;
+            d.zoom = self.zoom;
+            d.scroll_y = self.scroll_y;
+        }
+
+        let column = self.draw_document(ui, popup_open);
+        self.draw_overlays(ui, popup_open, prompt_open, column);
     }
 }
 
@@ -2811,6 +2947,45 @@ mod tests {
         #[test]
         fn a_suffixed_fragment_is_not_re_slugged() {
             assert_eq!(anchor_key("same-1"), "same-1");
+        }
+    }
+
+    mod download_gate {
+        use super::super::diagram::Gate;
+        use super::super::{apply_download_result, DiagramUi, DownloadError};
+        use crate::mermaid::{Renderer, Theme};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        fn ui() -> DiagramUi {
+            let d = std::env::temp_dir().join(format!("jiaoren-dl-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d,
+                validated: std::sync::OnceLock::new(),
+            });
+            DiagramUi::new(r, HashMap::new(), Theme::Light)
+        }
+
+        #[test]
+        fn a_successful_download_opens_the_gate() {
+            let mut d = ui();
+            d.hold_gate();
+            assert!(apply_download_result(&mut d, Ok(())).is_ok());
+            assert!(matches!(d.gate, Gate::Ready));
+        }
+
+        #[test]
+        fn a_failed_download_keeps_the_gate_shut_and_names_the_cause() {
+            let mut d = ui();
+            let err =
+                apply_download_result(&mut d, Err(DownloadError::MermaidJs("timeout".to_string())))
+                    .unwrap_err();
+            // The gate stays shut and the diagram text names mermaid.js, not
+            // Chromium; the caller gets the same failure for the banner.
+            assert!(matches!(&d.gate, Gate::Failed(msg) if msg.contains("mermaid.js")));
+            assert!(matches!(err, DownloadError::MermaidJs(_)));
         }
     }
 

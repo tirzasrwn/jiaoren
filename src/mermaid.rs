@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::store::{self, CacheKind};
 
+/// How long `output_with_timeout` waits for a pipe to reach EOF after the child
+/// is gone. Only a process outside the killed group can keep one open.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Wall-clock limit for one Chromium render. `--virtual-time-budget` bounds the
 /// page, not the process: a hung browser would otherwise burn a worker forever.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -86,6 +90,12 @@ pub struct Renderer {
     pub mermaid_js: PathBuf,
     /// Directory holding cached SVGs, error text and the HTML scratch page.
     pub cache_dir: PathBuf,
+    /// Verdict of the one-time cache-root privacy check. `cached` runs on the
+    /// UI thread for every diagram every frame, so it must not re-create and
+    /// re-stat the directory; `render` and the download path still validate
+    /// unconditionally because they write and execute. Struct literals set it
+    /// to `OnceLock::new()`.
+    pub(crate) validated: std::sync::OnceLock<Result<(), String>>,
 }
 
 /// Age that a temp file must reach before it is pruned, so a `.tmp` another
@@ -362,16 +372,21 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         .take()
         .ok_or_else(|| std::io::Error::other("no stderr pipe"))?;
     // Drain both pipes concurrently so a chatty render cannot fill a pipe and
-    // deadlock the wait loop.
-    let out_reader = std::thread::spawn(move || {
+    // deadlock the wait loop. Each reader reports over its own channel: a
+    // grandchild that escaped the process group can hold a pipe open after the
+    // kill, and joining such a reader would cost the caller its worker slot
+    // forever.
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
@@ -400,9 +415,10 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> std::io::Result<Ou
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Joining after the child is gone also reaps the pipe readers.
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    // The child is gone, so both pipes must reach EOF; the timeout only fires
+    // when something outside the group still holds one open.
+    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
     if let Some(e) = error {
         return Err(e);
     }
@@ -455,6 +471,7 @@ impl Renderer {
             chromium: None,
             mermaid_js,
             cache_dir,
+            validated: std::sync::OnceLock::new(),
         }
     }
 
@@ -472,9 +489,15 @@ impl Renderer {
 
     /// Cached outcome for `id` in `theme`; `None` when nothing is cached yet.
     pub fn cached(&self, id: &str, theme: Theme) -> Option<Result<PathBuf, String>> {
-        // Same fail-closed rule as `render`: never show an SVG or cached error
-        // read from a cache root that is not a real private directory.
-        if ensure_private_dir(&self.cache_dir).is_err() {
+        // Same fail-closed rule as `render`, but the privacy check is a verdict
+        // this `Renderer` keeps: the html hook asks for every diagram every
+        // frame, and a per-call `ensure_private_dir` would be several syscalls
+        // per diagram per frame on the UI thread.
+        if self
+            .validated
+            .get_or_init(|| ensure_private_dir(&self.cache_dir))
+            .is_err()
+        {
             return None;
         }
         let svg = self.svg_path(id, theme);
@@ -502,11 +525,16 @@ impl Renderer {
             return Err(RenderError::MermaidJs(msg));
         }
 
-        let chromium = self
-            .chromium
-            .clone()
-            .or_else(|| find_chromium(&self.cache_dir))
-            .ok_or(RenderError::ChromiumMissing)?;
+        // Borrow the discovered browser instead of copying the path: detection
+        // runs only when nothing has been found yet.
+        let discovered;
+        let chromium: &Path = match self.chromium.as_deref() {
+            Some(found) => found,
+            None => {
+                discovered = find_chromium(&self.cache_dir).ok_or(RenderError::ChromiumMissing)?;
+                &discovered
+            }
+        };
 
         self.ensure_mermaid_js()?;
 
@@ -519,7 +547,7 @@ impl Renderer {
         let page = build_html(&self.mermaid_js, &source, theme);
         fs::write(&html, &page).map_err(|e| RenderError::HtmlWrite(e.to_string()))?;
 
-        let out = self.run_chromium(&chromium, &html);
+        let out = self.run_chromium(chromium, &html);
         // Drop the scratch page on every path, including a timeout or spawn
         // failure, so the cache is not littered until the next prune.
         let _ = fs::remove_file(&html);
@@ -648,8 +676,12 @@ fn managed_mermaid_js(cache_dir: &Path) -> PathBuf {
     cache_dir.join(format!("mermaid-{MERMAID_VERSION}.min.js"))
 }
 
-/// One download at a time per process: first-run diagram workers all call
-/// `ensure_mermaid_js`, and a shared temp path would truncate and corrupt.
+/// One mermaid.js fetch per process. Every first-run diagram worker calls
+/// `ensure_mermaid_js`, and without this they would each download the same
+/// 5 MB file and race to publish it. Only workers take this lock — the UI
+/// thread never calls `ensure_mermaid_js` — so a slow download blocks queued
+/// renders, never a frame. (Corruption is already handled by the unique
+/// `dest.<pid>-<nanos>.tmp` name below.)
 static MERMAID_DOWNLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Verify `path` against `expected`, removing a mismatch so it is never reused.
@@ -1291,6 +1323,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: cache.join("mermaid.min.js"),
                 cache_dir: cache.to_path_buf(),
+                validated: std::sync::OnceLock::new(),
             }
         }
 
@@ -1310,33 +1343,63 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        #[test]
-        fn render_error_messages_are_unchanged() {
-            assert_eq!(
-                RenderError::ChromiumMissing.to_string(),
-                "chromium not found; set JIAOREN_CHROMIUM"
-            );
-            assert_eq!(
-                RenderError::MermaidJs("ERR:oops".into()).to_string(),
-                "ERR:oops"
-            );
-            assert_eq!(
-                RenderError::Spawn("/x/chromium: nope".into()).to_string(),
-                "spawn chromium /x/chromium: nope"
-            );
-            assert_eq!(
-                RenderError::Cache("/x is not a directory".into()).to_string(),
-                "/x is not a directory"
-            );
-            assert_eq!(
-                RenderError::HtmlWrite("e".into()).to_string(),
-                "write html: e"
-            );
-            assert_eq!(
-                RenderError::NoSvg.to_string(),
-                "no <svg> in chromium output"
-            );
-            assert_eq!(RenderError::Raster("e".into()).to_string(), "write svg: e");
+        /// One assertion per variant, so a changed message names the variant
+        /// that changed instead of failing a seven-way block (ch5 §5.1).
+        mod error_display {
+            use crate::mermaid::RenderError;
+
+            #[test]
+            fn chromium_missing_names_the_override_variable() {
+                assert_eq!(
+                    RenderError::ChromiumMissing.to_string(),
+                    "chromium not found; set JIAOREN_CHROMIUM"
+                );
+            }
+
+            #[test]
+            fn mermaid_text_is_passed_through_verbatim() {
+                assert_eq!(
+                    RenderError::MermaidJs("ERR:oops".into()).to_string(),
+                    "ERR:oops"
+                );
+            }
+
+            #[test]
+            fn spawn_error_names_the_binary() {
+                assert_eq!(
+                    RenderError::Spawn("/x/chromium: nope".into()).to_string(),
+                    "spawn chromium /x/chromium: nope"
+                );
+            }
+
+            #[test]
+            fn cache_error_keeps_the_reason() {
+                assert_eq!(
+                    RenderError::Cache("/x is not a directory".into()).to_string(),
+                    "/x is not a directory"
+                );
+            }
+
+            #[test]
+            fn html_write_error_names_the_step() {
+                assert_eq!(
+                    RenderError::HtmlWrite("e".into()).to_string(),
+                    "write html: e"
+                );
+            }
+
+            #[test]
+            fn missing_svg_is_reported_as_such() {
+                assert_eq!(
+                    RenderError::NoSvg.to_string(),
+                    "no <svg> in chromium output"
+                );
+            }
+
+            #[test]
+            fn svg_write_error_names_the_step() {
+                assert_eq!(RenderError::Raster("e".into()).to_string(), "write svg: e");
+            }
         }
 
         #[test]
@@ -1963,6 +2026,7 @@ mod tests {
                 chromium: Some(PathBuf::from("/nonexistent/chrome")),
                 mermaid_js: link.join("mermaid.min.js"),
                 cache_dir: link,
+                validated: std::sync::OnceLock::new(),
             };
             match r.render("k", "graph TD; A-->B;", Theme::Light) {
                 Err(RenderError::Cache(msg)) => {
@@ -1985,6 +2049,7 @@ mod tests {
                 chromium: None,
                 mermaid_js: link.join("mermaid.min.js"),
                 cache_dir: link,
+                validated: std::sync::OnceLock::new(),
             };
             fs::write(r.svg_path("k", Theme::Light), b"<svg/>").unwrap();
             fs::write(r.err_path("k", Theme::Dark), b"Parse error: x").unwrap();
@@ -2214,6 +2279,30 @@ mod tests {
             }
             assert!(!alive, "grandchild {pid} survived the timeout");
             let _ = fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_pipe_held_by_an_escaped_grandchild_does_not_block_the_worker() {
+            let made = Command::new("setsid")
+                .arg("true")
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made {
+                eprintln!("setsid unavailable; skipping");
+                return;
+            }
+            let mut cmd = Command::new("/bin/sh");
+            // The escaped `setsid sleep` leaves the killed process group but
+            // inherits stdout, so the pipe stays open after the kill.
+            cmd.arg("-c").arg("setsid sleep 5 & sleep 30");
+            let start = Instant::now();
+            let err = output_with_timeout(&mut cmd, Duration::from_millis(100)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "draining the pipes must be bounded, took {:?}",
+                start.elapsed()
+            );
         }
 
         // C-08: adversarial concatenation must not panic.

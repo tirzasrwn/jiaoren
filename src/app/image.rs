@@ -6,9 +6,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::imageops::FilterType;
 use image::RgbaImage;
@@ -16,10 +17,11 @@ use image::RgbaImage;
 use crate::doc::ImageSpec;
 
 use super::geometry::{
-    clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, zoom_anchored,
+    clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, popup_zoom_input,
+    zoom_anchored,
 };
 use super::table::table_pad;
-use super::{catch_worker, lock};
+use super::{catch_worker, lock, MAX_WORKERS};
 
 /// Texture cache key: the extracted image id plus its file modification time
 /// (nanoseconds since the epoch, `None` when the file is missing). A changed
@@ -36,6 +38,11 @@ const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound the RGBA buffer handed to the texture uploader; `image::Limits` can
 /// still let a decoded grayscale/RGB image expand past this on `to_rgba8`.
 const MAX_IMAGE_RGBA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long a cached image key (id → file mtime) is trusted before the file is
+/// stat'ed again. Reload and the folder watcher cover the fast paths; this only
+/// bounds staleness for files edited from outside the viewer.
+const KEY_TTL: Duration = Duration::from_millis(500);
 
 /// How much larger than the cached texture the required texture may get before
 /// it is resized again from the decoded source. The first popup zoom step is
@@ -128,7 +135,9 @@ enum LoadState {
 
 /// Shared, interior-mutable state backing the `<mdimg>` render path.
 pub(crate) struct ImageUi {
-    images: HashMap<String, ImageSpec>,
+    /// Specs are shared, so the draw path can keep one for the frame without
+    /// copying its three strings per image per frame.
+    images: HashMap<String, Rc<ImageSpec>>,
     /// Decoded RGBA sources keyed by `(id, mtime)`, kept so popup zoom can
     /// re-resize without re-reading the file. Bounded by `MAX_SOURCE_BYTES`.
     sources: HashMap<ImageKey, Arc<RgbaImage>>,
@@ -143,6 +152,13 @@ pub(crate) struct ImageUi {
     failures: HashMap<ImageKey, String>,
     /// Keys with a decode job queued or running.
     pending: HashSet<ImageKey>,
+    /// Cache key per image id, refreshed from disk at most every [`KEY_TTL`] so
+    /// the draw path costs no `stat` per image per frame.
+    keys: HashMap<String, ImageKey>,
+    /// When `keys` was last refreshed from disk.
+    keys_at: Instant,
+    /// Current version per image id: the O(n) eviction only runs when it changes.
+    live: HashMap<String, ImageKey>,
     queue: Arc<Mutex<VecDeque<Job>>>,
     result_tx: mpsc::Sender<WorkerMsg>,
     result_rx: mpsc::Receiver<WorkerMsg>,
@@ -172,7 +188,11 @@ pub(crate) struct ImageUi {
 impl ImageUi {
     pub(crate) fn new(images: HashMap<String, ImageSpec>) -> Self {
         let (tx, rx) = mpsc::channel();
-        ImageUi {
+        let images = images
+            .into_iter()
+            .map(|(id, spec)| (id, Rc::new(spec)))
+            .collect();
+        let mut ui = ImageUi {
             images,
             sources: HashMap::new(),
             source_order: VecDeque::new(),
@@ -180,6 +200,9 @@ impl ImageUi {
             textures: HashMap::new(),
             failures: HashMap::new(),
             pending: HashSet::new(),
+            keys: HashMap::new(),
+            keys_at: Instant::now(),
+            live: HashMap::new(),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             result_tx: tx,
             result_rx: rx,
@@ -191,7 +214,9 @@ impl ImageUi {
             popup_fresh: false,
             popup_closed_at: None,
             popup_closed_with_ctrl: false,
-        }
+        };
+        ui.refresh_keys_now();
+        ui
     }
 
     /// Record the document's reading column, zoom and viewport height once per
@@ -200,6 +225,7 @@ impl ImageUi {
         self.column = column;
         self.zoom = zoom;
         self.viewport_h = viewport_h;
+        self.refresh_keys();
         self.touched_sources.clear();
         self.trim_sources();
     }
@@ -207,7 +233,10 @@ impl ImageUi {
     /// Drop all per-document decode state on reload. Running workers keep their
     /// slot until they report; stale results are discarded in `poll`.
     pub(crate) fn reset(&mut self, images: HashMap<String, ImageSpec>) {
-        self.images = images;
+        self.images = images
+            .into_iter()
+            .map(|(id, spec)| (id, Rc::new(spec)))
+            .collect();
         self.sources.clear();
         self.source_order.clear();
         self.touched_sources.clear();
@@ -215,6 +244,8 @@ impl ImageUi {
         self.failures.clear();
         lock(&self.queue).clear();
         self.pending.clear();
+        self.live.clear();
+        self.refresh_keys_now();
         if self
             .popup
             .as_ref()
@@ -278,44 +309,58 @@ impl ImageUi {
 
     /// Start up to four workers, diagram-style.
     fn maybe_spawn(&mut self) {
-        while self.active_workers < 4 {
+        while self.active_workers < MAX_WORKERS {
             let job = lock(&self.queue).pop_front();
             let Some(Job { key, kind }) = job else {
                 break;
             };
-            self.active_workers += 1;
-            let tx = self.result_tx.clone();
-            thread::spawn(move || {
-                let started = std::time::Instant::now();
-                let res = match kind {
-                    JobKind::Decode {
-                        path,
-                        column,
-                        zoom,
-                        viewport_h,
-                        ppp,
-                    } => {
-                        trace(format_args!("decode start {}", path.display()));
-                        catch_worker("decode", || {
-                            decode_and_resize(&path, column, zoom, viewport_h, ppp)
-                        })
-                        .and_then(std::convert::identity)
-                    }
-                    JobKind::Resize { source, target } => {
-                        catch_worker("image resize", || resize_source(source, target))
-                            .and_then(std::convert::identity)
-                    }
-                };
-                if let Err(msg) = &res {
-                    trace(format_args!("image job failed {}: {msg}", key.0));
+            self.spawn_job(key, kind);
+        }
+    }
+
+    /// Run one queued image job on its own thread. A refused thread is recorded
+    /// as that key's failure: counting a slot that never started would leave
+    /// `active_workers` at the cap forever and stop every later decode.
+    fn spawn_job(&mut self, key: ImageKey, kind: JobKind) {
+        let tx = self.result_tx.clone();
+        let fail_key = key.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let started = std::time::Instant::now();
+            let res = match kind {
+                JobKind::Decode {
+                    path,
+                    column,
+                    zoom,
+                    viewport_h,
+                    ppp,
+                } => {
+                    trace(format_args!("decode start {}", path.display()));
+                    catch_worker("decode", || {
+                        decode_and_resize(&path, column, zoom, viewport_h, ppp)
+                    })
+                    .and_then(std::convert::identity)
                 }
-                trace(format_args!(
-                    "image job done {} in {:?}",
-                    key.0,
-                    started.elapsed()
-                ));
-                let _ = tx.send((key, res));
-            });
+                JobKind::Resize { source, target } => {
+                    catch_worker("image resize", || resize_source(source, target))
+                        .and_then(std::convert::identity)
+                }
+            };
+            if let Err(msg) = &res {
+                trace(format_args!("image job failed {}: {msg}", key.0));
+            }
+            trace(format_args!(
+                "image job done {} in {:?}",
+                key.0,
+                started.elapsed()
+            ));
+            let _ = tx.send((key, res));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                self.failures
+                    .insert(fail_key, format!("spawn image worker: {e}"));
+            }
         }
     }
 
@@ -335,11 +380,18 @@ impl ImageUi {
     }
 
     fn show_unpadded(&mut self, ui: &mut egui::Ui, id: &str) {
-        let spec = match self.images.get(id) {
-            Some(s) => s.clone(),
-            None => return, // unknown id: draw nothing, never panic
+        let Some(spec) = self.images.get(id).cloned() else {
+            return; // unknown id: draw nothing, never panic
         };
-        let key = key_for(id, &spec);
+        let Some(key) = self.image_key(id).cloned() else {
+            return; // the id vanished between the map and the key refresh
+        };
+        // Paint a cached failure from the borrow: a failure left on screen must
+        // not cost a `String` clone per image per frame.
+        if let Some(msg) = self.failures.get(&key) {
+            self.draw_error(ui, &spec, msg);
+            return;
+        }
         let intrinsic = self.intrinsic_for(&key);
         let display =
             intrinsic.map(|size| image_display_size(size, self.column, self.zoom, self.viewport_h));
@@ -407,51 +459,16 @@ impl ImageUi {
             self.note_popup_closed(ctx, ctrl_c);
             return;
         }
-        let (plus, minus, wheel_up, wheel_down, h, l, j, k, zero, fit) = ctx.input(|i| {
-            // Read wheel notches, not `smooth_scroll_delta`: the smoothed value
-            // spans many frames and would multiply one notch into many steps.
-            let (mut up, mut down) = (false, false);
-            for event in &i.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    up |= delta.y > 0.0;
-                    down |= delta.y < 0.0;
-                }
-            }
-            (
-                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                i.key_pressed(egui::Key::Minus),
-                up,
-                down,
-                i.key_pressed(egui::Key::H),
-                i.key_pressed(egui::Key::L),
-                i.key_pressed(egui::Key::J),
-                i.key_pressed(egui::Key::K),
-                i.key_pressed(egui::Key::Num0),
-                i.key_pressed(egui::Key::A),
-            )
-        });
-        let steps = i32::from(plus || wheel_up) - i32::from(minus || wheel_down);
+        let (steps, zero, fit, key_pan) = popup_zoom_input(ctx);
         let zoom_before = zoom;
         let reset = zero || fit;
         zoom = popup_zoom_after_keys(zoom, steps, reset);
-        pan += egui::vec2(
-            if l {
-                40.0
-            } else if h {
-                -40.0
-            } else {
-                0.0
-            },
-            if j {
-                40.0
-            } else if k {
-                -40.0
-            } else {
-                0.0
-            },
-        );
+        pan += key_pan;
 
-        let key = key_for(&id, &spec);
+        let Some(key) = self.image_key(&id).cloned() else {
+            self.note_popup_closed(ctx, false);
+            return;
+        };
         let (iw, ih) = self.intrinsic_for(&key).unwrap_or((640.0, 320.0));
         let screen = ctx.content_rect();
         let margin = 10.0;
@@ -486,57 +503,9 @@ impl ImageUi {
             pan = zoom_anchored(pan, anchor, old_size, image);
         }
         pan = clamp_pan(pan, image, view);
-        let dimmed = egui::Area::new(egui::Id::new("jiaoren-image-popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen, egui::Sense::click());
-                let painter = ui.painter().clone();
-                painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                // The popup panel stays; only the inner padding is gone. No
-                // border: the panel fill alone frames the picture.
-                painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
-                let drag = ui.interact(
-                    view_rect,
-                    egui::Id::new("jiaoren-image-popup-drag"),
-                    egui::Sense::drag(),
-                );
-                let dragging = drag.dragged();
-                if dragging {
-                    pan = clamp_pan(pan + drag.drag_delta(), image, view);
-                }
-                drag.on_hover_cursor(if dragging {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-                let clipped = painter.with_clip_rect(view_rect);
-                let image_rect = egui::Rect::from_min_size(view_rect.min + pan, image);
-                match &state {
-                    LoadState::Ready(entry) => {
-                        clipped.image(
-                            entry.handle.id(),
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    LoadState::Failed(msg) => {
-                        let galley = clipped.layout(
-                            format!("image error: {}: {msg}", spec.src),
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::RED,
-                            dw.max(1.0),
-                        );
-                        clipped.galley(image_rect.min, galley, egui::Color32::RED);
-                    }
-                    LoadState::Pending => draw_loading_rect(&clipped, image_rect),
-                }
-                response.clicked()
-            })
-            .inner;
+        let dimmed = paint_popup(
+            ctx, screen, panel, view_rect, view, image, &mut pan, &state, &spec,
+        );
 
         pan = clamp_pan(pan, image, view);
         self.popup = Some(PopupState { id, zoom, pan });
@@ -575,9 +544,12 @@ impl ImageUi {
     ) -> LoadState {
         // A reload or a changed mtime makes every other version of this image
         // dead: drop its texture and decoded source before adding the new one.
-        self.evict_other_versions(key);
+        // Checked once per version, not once per frame.
+        self.evict_version(key);
 
         if let Some(msg) = self.failures.get(key) {
+            // This copy is only for the popup, which keeps the message while it
+            // paints; the inline path pre-checks the map and borrows.
             return LoadState::Failed(msg.clone());
         }
         if let Some(entry) = self.textures.get(key).cloned() {
@@ -709,9 +681,43 @@ impl ImageUi {
     /// True while `key` is still the on-disk version of an image in this
     /// document. Results from workers started before a reload are dropped.
     fn key_is_current(&self, key: &ImageKey) -> bool {
-        self.images
-            .get(&key.0)
-            .is_some_and(|spec| key_for(&key.0, spec) == *key)
+        self.keys.get(&key.0) == Some(key)
+    }
+
+    /// Cache key for `id`, from the map [`Self::refresh_keys`] keeps current.
+    fn image_key(&self, id: &str) -> Option<&ImageKey> {
+        self.keys.get(id)
+    }
+
+    /// Refresh the per-image keys from disk at most every [`KEY_TTL`]: one
+    /// `stat` per image per window, not per image per frame.
+    fn refresh_keys(&mut self) {
+        if self.keys_at.elapsed() < KEY_TTL {
+            return;
+        }
+        self.refresh_keys_now();
+    }
+
+    /// Refresh the key map unconditionally: on install, the document's files
+    /// must be stat'ed even though the previous refresh just happened.
+    fn refresh_keys_now(&mut self) {
+        self.keys_at = Instant::now();
+        self.keys = self
+            .images
+            .iter()
+            .map(|(id, spec)| (id.clone(), key_for(id, spec)))
+            .collect();
+    }
+
+    /// Evict other versions of `id`'s file only when the current version
+    /// changed. The draw path calls this for every image every frame, and the
+    /// eviction is five whole-container scans.
+    fn evict_version(&mut self, key: &ImageKey) {
+        if self.live.get(&key.0) == Some(key) {
+            return;
+        }
+        self.live.insert(key.0.clone(), key.clone());
+        self.evict_other_versions(key);
     }
 
     fn placeholder_size(&self) -> (f32, f32) {
@@ -734,6 +740,77 @@ impl ImageUi {
         // the reason. The author's alt text stands in for the missing picture.
         ui.colored_label(egui::Color32::RED, error_label(spec, msg));
     }
+}
+
+/// Paint one frame of the overlay: dimmed background, popup panel, drag pan and
+/// the picture (or its error/loading placeholder). Returns whether the dimmed
+/// background was clicked, which the caller reads as "close".
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one frame of overlay geometry and load state"
+)]
+fn paint_popup(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    panel: egui::Rect,
+    view_rect: egui::Rect,
+    view: egui::Vec2,
+    image: egui::Vec2,
+    pan: &mut egui::Vec2,
+    state: &LoadState,
+    spec: &ImageSpec,
+) -> bool {
+    egui::Area::new(egui::Id::new("jiaoren-image-popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, egui::Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            // The popup panel stays; only the inner padding is gone. No border:
+            // the panel fill alone frames the picture.
+            painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
+            let drag = ui.interact(
+                view_rect,
+                egui::Id::new("jiaoren-image-popup-drag"),
+                egui::Sense::drag(),
+            );
+            let dragging = drag.dragged();
+            if dragging {
+                *pan = clamp_pan(*pan + drag.drag_delta(), image, view);
+            }
+            drag.on_hover_cursor(if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+            let clipped = painter.with_clip_rect(view_rect);
+            let image_rect = egui::Rect::from_min_size(view_rect.min + *pan, image);
+            match state {
+                LoadState::Ready(entry) => {
+                    clipped.image(
+                        entry.handle.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                LoadState::Failed(msg) => {
+                    let galley = clipped.layout(
+                        format!("image error: {}: {msg}", spec.src),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::RED,
+                        image.x.max(1.0),
+                    );
+                    clipped.galley(image_rect.min, galley, egui::Color32::RED);
+                }
+                LoadState::Pending => draw_loading_rect(&clipped, image_rect),
+            }
+            response.clicked()
+        })
+        .inner
 }
 
 /// Error line for a missing or undecodable image: the path, the reason and the
@@ -1240,6 +1317,62 @@ mod tests {
         }
 
         #[test]
+        fn never_spawns_more_than_the_worker_cap() {
+            let mut ui = ImageUi::new(HashMap::new());
+            let source = Arc::new(RgbaImage::new(2, 2));
+            for i in 0..MAX_WORKERS + 2 {
+                let key = image_cache_key(&format!("id{i}"), None);
+                lock(&ui.queue).push_back(Job {
+                    key,
+                    kind: JobKind::Resize {
+                        source: Arc::clone(&source),
+                        target: [1, 1],
+                    },
+                });
+            }
+            ui.maybe_spawn();
+            assert_eq!(ui.active_workers, MAX_WORKERS);
+            assert_eq!(lock(&ui.queue).len(), 2);
+            // Drain, so the test leaves no thread behind and the counter settles.
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ui.active_workers > 0 && std::time::Instant::now() < deadline {
+                ui.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
+        fn drops_a_result_for_an_image_version_that_is_gone() {
+            let spec = ImageSpec {
+                src: "/nope/a.png".to_string(),
+                alt: String::new(),
+                title: String::new(),
+            };
+            let mut ui = ImageUi::new(HashMap::from([("abc".to_string(), spec)]));
+            let ctx = egui::Context::default();
+            let stale = image_cache_key("abc", Some(UNIX_EPOCH + Duration::from_secs(1)));
+            ui.pending.insert(stale.clone());
+            ui.result_tx
+                .send((
+                    stale.clone(),
+                    Ok(Decoded {
+                        source: Arc::new(RgbaImage::new(2, 2)),
+                        resized: None,
+                        target: [2, 2],
+                    }),
+                ))
+                .unwrap();
+            ui.poll(&ctx);
+            // The file behind this key changed (or the document reloaded): the
+            // decode is dropped instead of uploaded under a dead key.
+            assert!(ui.textures.is_empty());
+            assert!(!ui.sources.contains_key(&stale));
+            assert_eq!(ui.active_workers, 0);
+        }
+
+        #[test]
         fn reload_drops_textures_and_sources() {
             let images = HashMap::from([(
                 "abc".to_string(),
@@ -1282,7 +1415,7 @@ mod tests {
             let mut ui = ImageUi::new(HashMap::new());
             ui.sources
                 .insert(old.clone(), Arc::new(RgbaImage::new(2, 2)));
-            ui.failures.insert(old.clone(), "old".to_string());
+            ui.failures.insert(old, "old".to_string());
             ui.evict_other_versions(&new);
             assert!(ui.sources.is_empty());
             assert!(ui.failures.is_empty());

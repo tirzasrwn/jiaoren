@@ -39,7 +39,7 @@ impl HeadingUi {
         let column = self.column;
         let body = justify::body_font(ui);
         let size = heading_size(spec.level, body.size);
-        let font = egui::FontId::new(size, body.family.clone());
+        let font = egui::FontId::new(size, body.family);
         let color = ui.visuals().strong_text_color();
         let runs = justify::parse_inline_cached(&spec.text);
         let row_h = ui.text_style_height(&egui::TextStyle::Body);
