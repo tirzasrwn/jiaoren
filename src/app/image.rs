@@ -19,7 +19,7 @@ use super::geometry::{
     clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, zoom_anchored,
 };
 use super::table::table_pad;
-use super::{catch_worker, lock};
+use super::{catch_worker, lock, MAX_WORKERS};
 
 /// Texture cache key: the extracted image id plus its file modification time
 /// (nanoseconds since the epoch, `None` when the file is missing). A changed
@@ -278,44 +278,58 @@ impl ImageUi {
 
     /// Start up to four workers, diagram-style.
     fn maybe_spawn(&mut self) {
-        while self.active_workers < 4 {
+        while self.active_workers < MAX_WORKERS {
             let job = lock(&self.queue).pop_front();
             let Some(Job { key, kind }) = job else {
                 break;
             };
-            self.active_workers += 1;
-            let tx = self.result_tx.clone();
-            thread::spawn(move || {
-                let started = std::time::Instant::now();
-                let res = match kind {
-                    JobKind::Decode {
-                        path,
-                        column,
-                        zoom,
-                        viewport_h,
-                        ppp,
-                    } => {
-                        trace(format_args!("decode start {}", path.display()));
-                        catch_worker("decode", || {
-                            decode_and_resize(&path, column, zoom, viewport_h, ppp)
-                        })
-                        .and_then(std::convert::identity)
-                    }
-                    JobKind::Resize { source, target } => {
-                        catch_worker("image resize", || resize_source(source, target))
-                            .and_then(std::convert::identity)
-                    }
-                };
-                if let Err(msg) = &res {
-                    trace(format_args!("image job failed {}: {msg}", key.0));
+            self.spawn_job(key, kind);
+        }
+    }
+
+    /// Run one queued image job on its own thread. A refused thread is recorded
+    /// as that key's failure: counting a slot that never started would leave
+    /// `active_workers` at the cap forever and stop every later decode.
+    fn spawn_job(&mut self, key: ImageKey, kind: JobKind) {
+        let tx = self.result_tx.clone();
+        let fail_key = key.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let started = std::time::Instant::now();
+            let res = match kind {
+                JobKind::Decode {
+                    path,
+                    column,
+                    zoom,
+                    viewport_h,
+                    ppp,
+                } => {
+                    trace(format_args!("decode start {}", path.display()));
+                    catch_worker("decode", || {
+                        decode_and_resize(&path, column, zoom, viewport_h, ppp)
+                    })
+                    .and_then(std::convert::identity)
                 }
-                trace(format_args!(
-                    "image job done {} in {:?}",
-                    key.0,
-                    started.elapsed()
-                ));
-                let _ = tx.send((key, res));
-            });
+                JobKind::Resize { source, target } => {
+                    catch_worker("image resize", || resize_source(source, target))
+                        .and_then(std::convert::identity)
+                }
+            };
+            if let Err(msg) = &res {
+                trace(format_args!("image job failed {}: {msg}", key.0));
+            }
+            trace(format_args!(
+                "image job done {} in {:?}",
+                key.0,
+                started.elapsed()
+            ));
+            let _ = tx.send((key, res));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                self.failures
+                    .insert(fail_key, format!("spawn image worker: {e}"));
+            }
         }
     }
 
@@ -1237,6 +1251,33 @@ mod tests {
             assert_eq!(entry.intrinsic, (8.0, 8.0));
             assert_eq!(entry.tex_size, [8, 8]);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn never_spawns_more_than_the_worker_cap() {
+            let mut ui = ImageUi::new(HashMap::new());
+            let source = Arc::new(RgbaImage::new(2, 2));
+            for i in 0..MAX_WORKERS + 2 {
+                let key = image_cache_key(&format!("id{i}"), None);
+                lock(&ui.queue).push_back(Job {
+                    key,
+                    kind: JobKind::Resize {
+                        source: Arc::clone(&source),
+                        target: [1, 1],
+                    },
+                });
+            }
+            ui.maybe_spawn();
+            assert_eq!(ui.active_workers, MAX_WORKERS);
+            assert_eq!(lock(&ui.queue).len(), 2);
+            // Drain, so the test leaves no thread behind and the counter settles.
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ui.active_workers > 0 && std::time::Instant::now() < deadline {
+                ui.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(ui.active_workers, 0);
         }
 
         #[test]

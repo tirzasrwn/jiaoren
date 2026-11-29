@@ -61,6 +61,11 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Worker threads a render pool may run at once. Diagram renders gate new
+/// content and raster/decode work follows, so both pools share the same small
+/// cap: a document's worth of diagrams must not become a process per diagram.
+pub(crate) const MAX_WORKERS: usize = 4;
+
 /// Run a worker body, turning a panic into an error result so the caller's
 /// `active_workers` and `pending` bookkeeping always settles. `label` names the
 /// failed job in the message ("decode panicked", "raster panicked", ...).

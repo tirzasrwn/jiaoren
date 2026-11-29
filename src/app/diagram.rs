@@ -14,7 +14,7 @@ use super::geometry::{
 };
 use super::raster::{rasterize, Raster, RasterJob};
 use super::table::table_pad;
-use super::{catch_worker, lock};
+use super::{catch_worker, lock, MAX_WORKERS};
 
 /// A render job handed to a worker thread: (diagram id, mermaid source, theme).
 type Job = (String, String, Theme);
@@ -354,43 +354,76 @@ impl DiagramUi {
     }
 
     fn maybe_spawn(&mut self) {
-        while self.active_workers < 4 {
+        while self.active_workers < MAX_WORKERS {
             // Diagram renders gate new content, so they go first.
             let job = lock(&self.queue).pop_front();
             if let Some((id, source, theme)) = job {
-                self.active_workers += 1;
-                let renderer = Arc::clone(&self.renderer);
-                let tx = self.result_tx.clone();
-                thread::spawn(move || {
-                    let res = catch_worker("diagram", || {
-                        renderer
-                            .render(&id, &source, theme)
-                            .map_err(|e| e.to_string())
-                    })
-                    .and_then(std::convert::identity);
-                    let _ = tx.send(WorkerMsg::Diagram((id, theme, res)));
-                });
+                self.spawn_diagram(id, source, theme);
                 continue;
             }
             let job = lock(&self.raster_queue).pop_front();
-            if let Some(RasterJob {
-                key,
-                path,
-                w,
-                h,
-                scale,
-            }) = job
-            {
-                self.active_workers += 1;
-                let tx = self.result_tx.clone();
-                thread::spawn(move || {
-                    let res = catch_worker("raster", || rasterize(&path, w, h, scale))
-                        .and_then(std::convert::identity);
-                    let _ = tx.send(WorkerMsg::Raster(key, res));
-                });
+            if let Some(job) = job {
+                self.spawn_raster(job);
                 continue;
             }
             break;
+        }
+    }
+
+    /// Render one diagram on its own thread. A refused thread is reported as
+    /// that diagram's failure: counting a slot that never started would leave
+    /// `active_workers` at the cap forever and stop every later render.
+    fn spawn_diagram(&mut self, id: String, source: String, theme: Theme) {
+        let renderer = Arc::clone(&self.renderer);
+        let tx = self.result_tx.clone();
+        let fail_id = id.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let res = catch_worker("diagram", || {
+                renderer
+                    .render(&id, &source, theme)
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(std::convert::identity);
+            let _ = tx.send(WorkerMsg::Diagram((id, theme, res)));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                self.failures.insert(
+                    (fail_id, theme.as_str()),
+                    format!("spawn render worker: {e}"),
+                );
+            }
+        }
+    }
+
+    /// Rasterize one queued SVG on its own thread, with the same spawn-failure
+    /// rule as [`Self::spawn_diagram`].
+    fn spawn_raster(
+        &mut self,
+        RasterJob {
+            key,
+            path,
+            w,
+            h,
+            scale,
+        }: RasterJob,
+    ) {
+        let tx = self.result_tx.clone();
+        let fail_key = key.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            let res = catch_worker("raster", || rasterize(&path, w, h, scale))
+                .and_then(std::convert::identity);
+            let _ = tx.send(WorkerMsg::Raster(key, res));
+        });
+        match spawned {
+            Ok(_) => self.active_workers += 1,
+            Err(e) => {
+                self.rasters.insert(
+                    fail_key,
+                    Raster::Failed(format!("spawn raster worker: {e}")),
+                );
+            }
         }
     }
 
@@ -970,6 +1003,41 @@ mod tests {
             // The recorded failure stays put: no retry of the same bucket.
             assert!(matches!(ui.rasters.get(&key), Some(Raster::Failed(_))));
             assert!(lock(&ui.raster_queue).is_empty());
+        }
+
+        #[test]
+        fn never_spawns_more_than_the_worker_cap() {
+            let d = std::env::temp_dir().join(format!("jiaoren-cap-{}", std::process::id()));
+            let r = Arc::new(Renderer {
+                chromium: None,
+                mermaid_js: d.join("mermaid.min.js"),
+                cache_dir: d.clone(),
+            });
+            let mut ui = DiagramUi::new(r, HashMap::new(), Theme::Light);
+            // Raster jobs on a missing file fail fast and touch no network or
+            // browser, so the cap is exercised without spawning Chromium.
+            for i in 0..MAX_WORKERS + 2 {
+                let key = raster_key(&format!("id{i}"), Theme::Light, 1, 1.0);
+                lock(&ui.raster_queue).push_back(RasterJob {
+                    key,
+                    path: d.join("missing.svg"),
+                    w: 10.0,
+                    h: 10.0,
+                    scale: 1.0,
+                });
+            }
+            ui.maybe_spawn();
+            assert_eq!(ui.active_workers, MAX_WORKERS);
+            assert_eq!(lock(&ui.raster_queue).len(), 2);
+            // Drain, so the test leaves no thread behind and the counter settles.
+            let ctx = egui::Context::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ui.active_workers > 0 && std::time::Instant::now() < deadline {
+                ui.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(ui.active_workers, 0);
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
