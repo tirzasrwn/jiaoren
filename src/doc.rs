@@ -341,9 +341,15 @@ fn strip_slug_html(s: &str) -> String {
     }
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = s.find('>');
     while i < s.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = s[i..].find('>').map(|k| i + k);
+        }
         let rest = &s[i..];
-        if let Some(len) = slug_tag_len(rest) {
+        if let Some(len) = slug_tag_len(rest, next_gt.map(|g| g - i)) {
             i += len;
             continue;
         }
@@ -357,21 +363,23 @@ fn strip_slug_html(s: &str) -> String {
 }
 
 /// Byte length of a tag-shaped `<…>` at the start of `s`: `<`, then an ASCII
-/// letter, `/`, `!` or `?`, then the next `>`. `None` for prose comparisons such
-/// as `a < b`, which are text even when a `>` follows later in the paragraph.
-fn tag_shape_len(s: &str) -> Option<usize> {
+/// letter, `/`, `!` or `?`, then the next `>`. `next_gt` is that `>` as an index
+/// into `s`; the caller caches it so the scan stays linear. `None` for prose
+/// comparisons such as `a < b`, which are text even when a `>` follows later in
+/// the paragraph.
+fn tag_shape_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
     let rest = s.strip_prefix('<')?;
     let first = rest.chars().next()?;
     if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
         return None;
     }
-    Some(rest.find('>')? + 2)
+    Some(next_gt? + 1)
 }
 
 /// Byte length of a real tag-like `<...>` at the start of `s`. Autolinks are
 /// rejected: their inner text carries `://` or starts with a URL scheme.
-fn slug_tag_len(s: &str) -> Option<usize> {
-    let len = tag_shape_len(s)?;
+fn slug_tag_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
+    let len = tag_shape_len(s, next_gt)?;
     if looks_like_autolink(&s[1..len - 1]) {
         return None;
     }
@@ -447,6 +455,38 @@ pub fn is_paragraph_start(line: &str) -> bool {
     // ponytail: pipe lines stay with the library (table detection ran first and
     // rejected this one) so an inline `|` is never half-claimed.
     !t.contains('|')
+}
+
+/// True when `line` is paragraph text: [`is_paragraph_start`] plus the shapes
+/// whose block takers have already declined it — 0–3 columns of hanging indent,
+/// inline HTML (not a raw block), an ATX marker without a space, and an inline
+/// `|`. Claiming these keeps one paragraph in one block instead of splitting it
+/// around a line the library would have joined (audit P-02).
+fn is_paragraph_text(line: &str) -> bool {
+    let t = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+    let indent = t.len() - t.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let body = &t[indent..];
+    if is_paragraph_start(body) {
+        return true;
+    }
+    match body.as_bytes().first() {
+        Some(b'<') => !opens_raw_html_block(line),
+        Some(b'#') => atx_heading(body).is_none(),
+        _ if body.contains('|') => !is_block_boundary(body),
+        _ => false,
+    }
+}
+
+/// True when a GFM table starts at `lines[j]`: the row carries a `|` and the
+/// next line is a delimiter row, so the table taker must own both lines.
+fn starts_table(lines: &[&str], j: usize) -> bool {
+    lines[j].contains('|')
+        && lines
+            .get(j + 1)
+            .is_some_and(|next| looks_like_delimiter_row(next))
 }
 
 fn is_thematic_break(t: &str) -> bool {
@@ -573,6 +613,11 @@ fn strip_html_comments(s: &str) -> String {
                 i += "<!--".len() + end + "-->".len();
                 continue;
             }
+            // No closer anywhere after this opener: no later `<!--` can be
+            // closed either, so keep the rest literal instead of rescanning the
+            // tail once per opener (audit P-03).
+            out.push_str(rest);
+            break;
         }
         let Some(c) = rest.chars().next() else {
             break;
@@ -705,13 +750,7 @@ fn is_setext_underline(line: &str) -> bool {
 /// A paragraph continuation may be indented 1–3 spaces (CommonMark allows a
 /// hanging indent); 4+ spaces is code or a nested block, so the run ends there.
 fn is_paragraph_continuation(line: &str) -> bool {
-    let t = line.trim_end_matches(['\r', '\n', ' ', '\t']);
-    let indent = t.len() - t.trim_start_matches(' ').len();
-    match indent {
-        0 => is_paragraph_start(t),
-        1..=3 => is_paragraph_start(t.trim_start_matches(' ')),
-        _ => false,
-    }
+    is_paragraph_text(line)
 }
 
 /// A paragraph line with trailing CR/LF removed. Two or more trailing spaces
@@ -956,11 +995,11 @@ impl Prep<'_> {
     /// win, so the title and the underline are emitted as a heading placeholder.
     fn take_paragraph(&mut self, lines: &[&str], start: usize) -> Option<usize> {
         let line = lines[start];
-        if !(is_paragraph_start(line) || is_standalone_image_start(line)) {
+        if !(is_paragraph_text(line) || is_standalone_image_start(line)) {
             return None;
         }
         let mut j = start + 1;
-        while j < lines.len() && is_paragraph_continuation(lines[j]) {
+        while j < lines.len() && is_paragraph_continuation(lines[j]) && !starts_table(lines, j) {
             j += 1;
         }
         let setext_end = if j < lines.len() && is_setext_underline(lines[j]) {
@@ -1576,6 +1615,16 @@ fn opens_raw_html_block(line: &str) -> bool {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
+    // A tag name must be followed by whitespace, the tag end or a self-closing
+    // slash. `<https://…>`, `<mailto:…>` and `<user@host>` fail this and are
+    // autolinks: they belong to the paragraph path, not to a raw block.
+    let after = &body[name.len()..];
+    if !name.is_empty()
+        && !(after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || matches!(c, '>' | '/')))
+    {
+        return false;
+    }
     !INLINE_HTML_TAGS
         .iter()
         .any(|tag| tag.eq_ignore_ascii_case(&name))
@@ -2025,12 +2074,23 @@ fn collect_reference_definitions(
             continue;
         }
         let target = rest[end + 2..].trim();
-        let url = image_target(target).unwrap_or("");
+        let Some((url, title)) = image_parts(target) else {
+            continue;
+        };
         if id.is_empty() || url.is_empty() {
             continue;
         }
         defs.entry(id).or_insert_with(|| url.to_string());
         taken.insert(i);
+        // A definition without a title may carry it on the next line; claim that
+        // line too so it is not rendered as a stray paragraph (audit P-06).
+        if title.is_empty()
+            && lines
+                .get(i + 1)
+                .is_some_and(|next| image_title(next.trim()).is_some())
+        {
+            taken.insert(i + 1);
+        }
     }
     (defs, taken)
 }
@@ -2115,7 +2175,13 @@ fn literal_prose_line(line: &str) -> String {
 fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> String {
     let mut out = String::with_capacity(md.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = md.find('>');
     while i < md.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = md[i..].find('>').map(|k| i + k);
+        }
         let rest = &md[i..];
         let Some(c) = rest.chars().next() else {
             break;
@@ -2148,15 +2214,21 @@ fn expand_links(md: &str, refs: &std::collections::HashMap<String, String>) -> S
             // Inline HTML and autolinks: copy the tag verbatim so a URL inside
             // an attribute is not rewritten into Markdown. Only a tag-shaped
             // `<…>` counts; prose like `a < b` keeps its autolinks.
-            if let Some(len) = tag_shape_len(rest) {
+            if let Some(len) = tag_shape_len(rest, next_gt.map(|g| g - i)) {
                 out.push_str(&rest[..len]);
                 i += len;
                 continue;
             }
         }
         // Autolinks only start at a word boundary; scanning from every
-        // character would be quadratic on a long whitespace-free token.
-        let at_word_start = i == 0 || md[..i].chars().next_back().is_some_and(char::is_whitespace);
+        // character would be quadratic on a long whitespace-free token. GFM:
+        // "beginning of a line, after whitespace, or any of the delimiting
+        // characters *, _, ~, and (" (audit P-08).
+        let at_word_start = i == 0
+            || md[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '*' | '_' | '~' | '('));
         if at_word_start {
             if let Some((len, url)) = autolink_at(rest) {
                 let text = &rest[..len];
@@ -2201,11 +2273,25 @@ fn reference_or_inline(
     };
     let url = refs.get(&normalize_ref(&id))?;
     let text = if image {
-        format!("![{label}]({url})")
+        format!("![{label}]({})", link_destination(url))
     } else {
-        format!("[{label}]({url})")
+        format!("[{label}]({})", link_destination(url))
     };
     Some((text, bang + label_end + 1 + used_after))
+}
+
+/// A rewritten link destination: angle-bracket it when a bare destination would
+/// end early or be invalid (whitespace, parentheses, angle brackets) — audit
+/// P-09. The image path has the same rule in [`file_uri`].
+fn link_destination(url: &str) -> String {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
+    {
+        format!("<{url}>")
+    } else {
+        url.to_string()
+    }
 }
 
 /// A bare `http(s)://`, `www.` or email at the start of `s`: length and target.
@@ -2218,11 +2304,14 @@ fn autolink_at(s: &str) -> Option<(usize, String)> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
             .unwrap_or(s.len());
         let mut text = &s[..end];
-        while text
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
-        {
+        // GFM: trailing `? ! . , : * _ ~` (plus a closing bracket) stay outside
+        // the link.
+        while text.chars().last().is_some_and(|c| {
+            matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '*' | '_' | '~'
+            )
+        }) {
             text = &text[..text.len() - 1];
         }
         if text.len() <= prefix.len() {
@@ -2242,11 +2331,12 @@ fn autolink_at(s: &str) -> Option<(usize, String)> {
     let mut word = &s[..end];
     // Same trailing punctuation as the URL branch: keep sentence punctuation
     // out of the address, and let a sentence-final `a@b.co.` still link.
-    while word
-        .chars()
-        .last()
-        .is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']'))
-    {
+    while word.chars().last().is_some_and(|c| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '*' | '_' | '~'
+        )
+    }) {
         word = &word[..word.len() - 1];
     }
     let at = word.find('@')?;
@@ -2615,7 +2705,8 @@ mod tests {
     }
 
     mod text_hygiene {
-        use super::super::{clean_text, prepare};
+        use super::super::{clean_text, prepare, strip_html_comments};
+        use std::time::{Duration, Instant};
 
         #[test]
         fn controls_are_stripped_and_separators_become_spaces() {
@@ -2624,6 +2715,24 @@ mod tests {
             let p = prepare("a\u{0}b\n\n\u{2028}x\n", std::path::Path::new("/tmp"));
             assert!(!p.markdown.contains('\u{0}'));
             assert!(!p.markdown.contains('\u{2028}'));
+        }
+
+        #[test]
+        fn unterminated_comment_is_not_rescanned() {
+            // The text stays literal; the scan must stop at the first opener
+            // that has no `-->` instead of rescanning the tail per opener.
+            assert_eq!(strip_html_comments("a<!--b<!--c"), "a<!--b<!--c");
+            let src = format!("x{}", "<!--".repeat(25_000));
+            let started = Instant::now();
+            let out = strip_html_comments(&src);
+            let elapsed = started.elapsed();
+            assert_eq!(out, src);
+            // Generous ceiling: the fixed scan is microseconds, the rescanning
+            // one took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "an unterminated comment run was rescanned: {elapsed:?}"
+            );
         }
 
         #[test]
@@ -2942,8 +3051,13 @@ mod tests {
 
         #[test]
         fn pipes_in_list_quote_indent_are_never_tables() {
-            let out = prepare("a | b alone\n", Path::new("/d")).markdown;
-            assert!(out.contains("a | b alone"));
+            let p = prepare("a | b alone\n", Path::new("/d"));
+            assert!(p.tables.is_empty());
+            assert!(
+                p.paragraphs.values().any(|s| s == "a | b alone"),
+                "{:?}",
+                p.paragraphs
+            );
             let md = "- | a | b |\n  |---|---|\n> | q |\n\n    | code |\n";
             let p = prepare(md, Path::new("/d"));
             assert!(p.tables.is_empty());
@@ -3560,7 +3674,9 @@ mod tests {
 
         #[test]
         fn thematic_break_and_indented_line_are_not_paragraphs() {
-            let md = "---\n\n***\n\n  indented\n";
+            // 4 columns is indented code; 1–3 columns is a paragraph with a
+            // hanging indent and is claimed as prose (audit P-02).
+            let md = "---\n\n***\n\n    indented\n";
             assert!(prepare(md, Path::new("/d")).paragraphs.is_empty());
         }
 
@@ -3657,8 +3773,75 @@ mod tests {
                 "every raw prose path must strip comments: {:?}",
                 p.markdown
             );
-            assert!(p.markdown.contains("Use a | b syntax"), "{:?}", p.markdown);
+            assert!(
+                p.paragraphs.values().all(|s| !s.contains("<!--")),
+                "a claimed pipe paragraph must not keep a comment: {:?}",
+                p.paragraphs
+            );
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("Use a | b syntax")),
+                "{:?}",
+                p.paragraphs
+            );
             assert!(p.markdown.contains("outro"), "{:?}", p.markdown);
+        }
+
+        #[test]
+        fn paragraph_starting_with_inline_html_is_one_block() {
+            let p = prepare("<b>bold</b> first line\nsecond line\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "<b>bold</b> first line\nsecond line"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn leading_one_space_paragraph_is_one_block() {
+            let p = prepare(" first line\nsecond line\nthird line\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "first line\nsecond line\nthird line"),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("#hashtag is a thing\nand more text\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "#hashtag is a thing\nand more text"),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn interior_pipe_line_stays_in_one_paragraph() {
+            let p = prepare("alpha\nbeta | gamma\ndelta\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s == "alpha\nbeta | gamma\ndelta"),
+                "{:?}",
+                p.paragraphs
+            );
+            // A real table directly after a paragraph still wins both lines.
+            let p = prepare("intro\n| a | b |\n|---|---|\n| 1 | 2 |\n", Path::new("/d"));
+            assert_eq!(p.tables.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs.values().any(|s| s == "intro"),
+                "{:?}",
+                p.paragraphs
+            );
         }
 
         #[test]
@@ -3679,10 +3862,12 @@ mod tests {
                       > <!-- fenced -->\n\
                       > ```\n";
             let p = prepare(md, Path::new("/d"));
+            let prose: String = p.paragraphs.values().cloned().collect();
             assert!(
-                p.markdown.matches("<!--").count() == 2,
-                "inline code and fenced code keep their comments: {:?}",
-                p.markdown
+                p.markdown.matches("<!--").count() + prose.matches("<!--").count() == 2,
+                "inline code and fenced code keep their comments: {:?} / {:?}",
+                p.markdown,
+                p.paragraphs
             );
         }
 
@@ -4210,6 +4395,122 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(out.contains("<a href=\"https://x.test\">"), "{out}");
+        }
+
+        #[test]
+        fn reference_title_on_the_next_line_is_consumed() {
+            let p = prepare(
+                "[foo]: /url\n  \"the title\"\n\nsee [foo]\n",
+                Path::new("/d"),
+            );
+            assert!(
+                p.paragraphs.values().any(|s| s.contains("[foo](/url)")),
+                "{:?}",
+                p.paragraphs
+            );
+            assert!(
+                !p.paragraphs.values().any(|s| s.contains("the title")),
+                "{:?}",
+                p.paragraphs
+            );
+            assert!(!p.markdown.contains("the title"), "{:?}", p.markdown);
+            // A definition that already has a title keeps the next line.
+            let p = prepare("[f]: /u \"t\"\n\"quoted prose\"\n", Path::new("/d"));
+            assert!(
+                p.paragraphs.values().any(|s| s.contains("quoted prose")),
+                "{:?}",
+                p.paragraphs
+            );
+        }
+
+        #[test]
+        fn autolink_after_punctuation() {
+            // GFM 6.9: recognised at the beginning of a line, after whitespace,
+            // or after one of `*`, `_`, `~`, `(`.
+            for (md, want) in [
+                (
+                    "see (https://x.test) here\n",
+                    "[https://x.test](https://x.test)",
+                ),
+                (
+                    "see (www.x.test) here\n",
+                    "[www.x.test](https://www.x.test)",
+                ),
+                ("**https://x.test**\n", "[https://x.test](https://x.test)"),
+            ] {
+                let p = prepare(md, Path::new("/d"));
+                let src = p.paragraphs.values().next().expect("paragraph");
+                assert!(src.contains(want), "{md:?} -> {src:?}");
+            }
+            // `:` is not a GFM delimiter, so this stays literal text.
+            let p = prepare("see:https://x.test\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert_eq!(src, "see:https://x.test");
+        }
+
+        #[test]
+        fn angle_reference_destination_keeps_its_brackets() {
+            let p = prepare("[bar]: <my file.md>\n\nsee [bar]\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert!(src.contains("[bar](<my file.md>)"), "{src:?}");
+            // A destination without spaces is emitted bare.
+            let p = prepare("[baz]: /plain\n\nsee [baz]\n", Path::new("/d"));
+            let src = p.paragraphs.values().next().expect("paragraph");
+            assert!(src.contains("[baz](/plain)"), "{src:?}");
+        }
+
+        #[test]
+        fn standalone_angle_autolink_stays_in_a_paragraph() {
+            let p = prepare("<https://example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("<https://example.com>")),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("See the docs at\n<https://example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            assert!(
+                p.paragraphs
+                    .values()
+                    .any(|s| s.contains("<https://example.com>")),
+                "{:?}",
+                p.paragraphs
+            );
+            let p = prepare("<mailto:test@example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+            let p = prepare("<test@example.com>\n", Path::new("/d"));
+            assert_eq!(p.paragraphs.len(), 1, "{:?}", p.markdown);
+        }
+
+        #[test]
+        fn unclosed_angle_run_is_not_rescanned() {
+            use std::time::{Duration, Instant};
+
+            let refs = std::collections::HashMap::new();
+            assert_eq!(expand_links("x<a<a> y", &refs), "x<a<a> y");
+            // No `>` at all: every `<a` used to scan the whole tail.
+            let src = format!("x{}", "<a".repeat(500_000));
+            let started = Instant::now();
+            let out = expand_links(&src, &refs);
+            let links_elapsed = started.elapsed();
+            assert_eq!(out.len(), src.len());
+            let started = Instant::now();
+            let slugged = slug(&src);
+            let slug_elapsed = started.elapsed();
+            assert!(!slugged.is_empty());
+            // Generous ceiling: the cached scan is linear, the rescanning one
+            // took seconds for this size on the audit machine.
+            assert!(
+                links_elapsed < Duration::from_secs(2),
+                "expand_links rescanned the tail per `<`: {links_elapsed:?}"
+            );
+            assert!(
+                slug_elapsed < Duration::from_secs(2),
+                "slug rescanned the tail per `<`: {slug_elapsed:?}"
+            );
         }
     }
 

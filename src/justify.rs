@@ -144,7 +144,7 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
             if let Some((start, end, used)) = code_span_at(rest) {
                 flush_text(&mut runs, &mut text);
                 runs.push(Run {
-                    text: rest[start..end].to_string(),
+                    text: strip_code_span_edge_spaces(&rest[start..end]).to_string(),
                     kind: RunKind::Code,
                 });
                 i += used;
@@ -158,10 +158,21 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
         if c == '[' {
             if let Some((label, url, len)) = parse_link(rest) {
                 flush_text(&mut runs, &mut text);
-                runs.push(Run {
-                    text: unescape(label),
-                    kind: RunKind::Link(url),
-                });
+                // The label is inline content, not literal text (audit P-05).
+                let inner = parse_inline_at(label, depth + 1);
+                if inner.is_empty() {
+                    // An empty label still owns a link run: the table CSV path
+                    // uses the empty-link-after-`!` shape to drop an image bang.
+                    runs.push(Run {
+                        text: String::new(),
+                        kind: RunKind::Link(url),
+                    });
+                } else {
+                    runs.extend(inner.into_iter().map(|r| Run {
+                        kind: combine(&RunKind::Link(Rc::clone(&url)), r.kind),
+                        ..r
+                    }));
+                }
                 i += len;
                 continue;
             }
@@ -227,13 +238,15 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
         }
 
         if let Some(after) = rest.strip_prefix("~~") {
-            if delimiter_can_open(md, i, 2, '~') {
+            if depth < MAX_INLINE_DEPTH && delimiter_can_open(md, i, 2, '~') {
                 if let Some(end) = find_marker(after, "~~", '~') {
                     flush_text(&mut runs, &mut text);
-                    runs.push(Run {
-                        text: unescape(&after[..end]),
-                        kind: RunKind::Strike,
-                    });
+                    // The struck text is inline content too (audit P-05).
+                    let inner = parse_inline_at(&after[..end], depth + 1);
+                    runs.extend(inner.into_iter().map(|r| Run {
+                        kind: combine(&RunKind::Strike, r.kind),
+                        ..r
+                    }));
                     i += end + 4;
                     continue;
                 }
@@ -331,7 +344,15 @@ fn decode_numeric_entity(s: &str) -> Option<(char, usize)> {
         Some(hex) => (16, hex),
         None => (10, rest),
     };
-    let body = &digits[..digits.find(';')?];
+    // A valid code point needs at most 8 digits; the cap only bounds the scan
+    // so a run of `&#` with no `;` cannot rescan the tail per opener (audit
+    // P-04). 32 keeps long out-of-range references decoding to U+FFFD.
+    const MAX_DIGITS: usize = 32;
+    let end = digits
+        .bytes()
+        .take(MAX_DIGITS + 1)
+        .position(|b| b == b';')?;
+    let body = &digits[..end];
     if body.is_empty() || !body.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
@@ -553,27 +574,24 @@ pub(crate) fn link_inner(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c == '\\' {
-            if let Some(next) = it.next() {
-                out.push(next);
-            } else {
-                out.push('\\');
-            }
-        } else {
-            out.push(c);
-        }
+/// CommonMark strips one space from each end of a code span's interior when both
+/// ends are spaces and the interior is not all spaces (audit P-07).
+fn strip_code_span_edge_spaces(s: &str) -> &str {
+    if s.len() > 1 && s.starts_with(' ') && s.ends_with(' ') && !s.chars().all(|c| c == ' ') {
+        &s[1..s.len() - 1]
+    } else {
+        s
     }
-    out
 }
 
 /// Apply an outer emphasis kind to an inner run. Text becomes the outer style;
-/// bold+italic collapses to `BoldItalic`; code and links keep their own kind.
+/// bold+italic collapses to `BoldItalic`; code and links keep their own kind. A
+/// link outside keeps its target (the label is the link, its inner style is
+/// secondary); struck text keeps the strike unless it is a link or code span.
 fn combine(outer: &RunKind, inner: RunKind) -> RunKind {
     match (outer, inner) {
+        (RunKind::Link(url), _) => RunKind::Link(Rc::clone(url)),
+        (RunKind::Strike, RunKind::Text) => RunKind::Strike,
         (RunKind::Bold, RunKind::Text) => RunKind::Bold,
         (RunKind::Bold, RunKind::Code) | (RunKind::BoldItalic, RunKind::Code) => RunKind::BoldCode,
         (RunKind::Bold, RunKind::Italic) | (RunKind::Italic, RunKind::Bold) => RunKind::BoldItalic,
@@ -753,9 +771,15 @@ pub(crate) fn strip_html(s: &str) -> String {
     }
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    // First `>` at or after `i`, refreshed only once the scan passes it: a run
+    // of `<a` with no `>` must not rescan the tail per `<` (audit P-04).
+    let mut next_gt = s.find('>');
     while i < s.len() {
+        if next_gt.is_some_and(|g| g <= i) {
+            next_gt = s[i..].find('>').map(|k| i + k);
+        }
         let rest = &s[i..];
-        if let Some(len) = html_tag_len(rest) {
+        if let Some(len) = html_tag_len(rest, next_gt.map(|g| g - i)) {
             i += len;
             continue;
         }
@@ -774,14 +798,16 @@ fn byte_at(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
 }
 
-/// Byte length of a tag-like `<...>` at the start of `s`, if any.
-fn html_tag_len(s: &str) -> Option<usize> {
+/// Byte length of a tag-like `<...>` at the start of `s`, if any. `next_gt` is
+/// the first `>` at or after it as an index into `s`; the caller caches it so a
+/// run of `<a` with no `>` stays linear (audit P-04).
+fn html_tag_len(s: &str, next_gt: Option<usize>) -> Option<usize> {
     let rest = s.strip_prefix('<')?;
     let first = rest.chars().next()?;
     if !(first.is_ascii_alphabetic() || matches!(first, '/' | '!' | '?')) {
         return None;
     }
-    rest.find('>').map(|end| end + 2)
+    next_gt.map(|g| g + 1)
 }
 
 /// Layout every word fragment with the real egui font metrics. Words are split
@@ -1930,6 +1956,28 @@ mod tests {
         }
     }
 
+    mod strip_html {
+        use super::super::strip_html;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn html_tag_run_is_not_rescanned() {
+            assert_eq!(strip_html("a <b>c</b>"), "a c");
+            // No `>` at all: every `<a` used to scan the whole tail.
+            let src = format!("x{}", "<a".repeat(500_000));
+            let started = Instant::now();
+            let out = strip_html(&src);
+            let elapsed = started.elapsed();
+            assert_eq!(out, src);
+            // Generous ceiling: the cached scan is linear, the rescanning one
+            // took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "strip_html rescanned the tail per `<`: {elapsed:?}"
+            );
+        }
+    }
+
     mod links {
         use super::super::link_is_safe;
 
@@ -2079,6 +2127,57 @@ mod tests {
                 "\"q\" 's' 't'"
             );
             assert_eq!(joined("&bogus; &amp"), "&bogus; &amp");
+        }
+
+        #[test]
+        fn unterminated_numeric_entity_run_is_linear() {
+            use std::time::{Duration, Instant};
+
+            // No `;` anywhere: every `&#` used to scan the whole tail.
+            let src = "&#".repeat(500_000);
+            let started = Instant::now();
+            let runs = parse_inline(&src);
+            let elapsed = started.elapsed();
+            let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(joined, src);
+            // Generous ceiling: the bounded scan is microseconds, the
+            // rescanning one took seconds for this size on the audit machine.
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "decode_entity rescanned the tail per `&#`: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn link_label_inline_markup_is_visible() {
+            let runs = parse_inline("[**b**](u)");
+            let visible: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(visible, "b");
+            assert!(
+                runs.iter().all(|r| matches!(r.kind, RunKind::Link(_))),
+                "{runs:?}"
+            );
+
+            assert_eq!(joined("[a *i* b](https://x.test)"), "a i b");
+
+            // A link inside strikethrough keeps its label as a link.
+            let runs = parse_inline("~~a [b](u)~~");
+            let visible: String = runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(visible, "a b");
+            assert!(
+                runs.iter()
+                    .any(|r| r.kind == RunKind::Link("u".into()) && r.text == "b"),
+                "{runs:?}"
+            );
+        }
+
+        #[test]
+        fn code_span_strips_one_edge_space() {
+            assert_eq!(joined("` a `"), "a");
+            assert_eq!(joined("`  a  `"), " a ");
+            assert_eq!(joined("`a `"), "a ");
+            assert_eq!(joined("` a`"), " a");
+            assert_eq!(joined("`  `"), "  ");
         }
 
         #[test]
