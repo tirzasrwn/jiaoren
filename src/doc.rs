@@ -741,6 +741,416 @@ fn strip_hanging_indent(line: &str) -> &str {
     &line[n.min(3)..]
 }
 
+/// One fenced block opener, kept while its body lines accumulate.
+struct OpenFence {
+    /// Fence character (`` ` `` or `~`).
+    ch: char,
+    /// Length of the opening run.
+    len: usize,
+    /// Info string after the run, empty when absent.
+    info: String,
+    /// The verbatim opener line, re-emitted when the fence never closes.
+    open_line: String,
+}
+
+/// Mutable state of the [`prepare`] walk: the rewritten Markdown, every
+/// extracted block, and the context each block taker needs.
+struct Prep<'a> {
+    out: String,
+    diagrams: HashMap<String, String>,
+    tables: HashMap<String, TableSpec>,
+    lists: HashMap<String, ListSpec>,
+    paragraphs: HashMap<String, String>,
+    quotes: HashMap<String, QuoteSpec>,
+    images: HashMap<String, ImageSpec>,
+    headings: HashMap<String, HeadingSpec>,
+    toc: Vec<TocEntry>,
+    code: HashMap<String, CodeSpec>,
+    /// Occurrence counter: identical headings still get distinct ids, so each
+    /// keeps its own start/EOF gap flags in the map.
+    heading_seq: usize,
+    /// Link reference definitions, keyed by their normalized id.
+    refs: HashMap<String, String>,
+    /// Index of the last non-blank line: makes "any content after here" O(1)
+    /// instead of a fresh scan per heading.
+    last_content: Option<usize>,
+    doc_dir: &'a Path,
+}
+
+impl Prep<'_> {
+    /// Claim the block starting at `start`, emit it, and return the index just
+    /// past it. The order is load-bearing: a footnote or raw HTML block owns its
+    /// lines before any inline parse, a quoted mermaid/table is pulled out before
+    /// the library sees it, a table and then a list win over a paragraph, and a
+    /// heading wins over the paragraph run that would swallow it.
+    fn take_block(&mut self, lines: &[&str], start: usize) -> usize {
+        self.take_footnote(lines, start)
+            .or_else(|| self.take_raw_html(lines, start))
+            .or_else(|| self.take_quote_mermaid(lines, start))
+            .or_else(|| self.take_quote_table(lines, start))
+            .or_else(|| self.take_table(lines, start))
+            .or_else(|| self.take_list(lines, start))
+            .or_else(|| self.take_paragraph(lines, start))
+            .or_else(|| self.take_quote(lines, start))
+            .or_else(|| self.take_atx_heading(lines, start))
+            .unwrap_or_else(|| {
+                self.push_plain(lines[start]);
+                start + 1
+            })
+    }
+
+    /// Footnotes are unsupported: keep a definition and its indented
+    /// continuation as literal prose so the continuation never turns into a
+    /// top-level code block (audit T-GF-011).
+    fn take_footnote(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let end = footnote_definition_end(lines, start)?;
+        let raw: Vec<String> = lines[start..end]
+            .iter()
+            .map(|l| literal_prose_line(l))
+            .collect();
+        let block: Vec<&str> = raw.iter().map(String::as_str).collect();
+        let source = strip_prose_comments(&block);
+        let source = source.trim_end_matches('\n');
+        if !source.trim().is_empty() {
+            let id = paragraph_id(source);
+            self.paragraphs.insert(id.clone(), source.to_string());
+            push_placeholder(&mut self.out, "mdpara", &id);
+        }
+        Some(end)
+    }
+
+    /// Raw HTML block: the line starts with `<` at ≤3 spaces of indent and is
+    /// not an inline tag. Emit through to the next blank line verbatim and run
+    /// no Markdown logic inside, so a spacer's blank line can never terminate
+    /// the block and expose `# …` as a heading.
+    fn take_raw_html(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        if !opens_raw_html_block(lines[start]) {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < lines.len() && !lines[j].trim().is_empty() {
+            j += 1;
+        }
+        let raw = lines[start..j].iter().copied().collect::<String>();
+        let text = html_block_text(&raw);
+        let text = text.trim();
+        if !text.is_empty() {
+            let source = rewrite_images(text, self.doc_dir);
+            let id = paragraph_id(&source);
+            self.paragraphs.insert(id.clone(), source);
+            push_placeholder(&mut self.out, "mdpara", &id);
+        }
+        Some(j)
+    }
+
+    /// A Mermaid fence inside a quote: extract it so the library does not render
+    /// it as a code block (audit T-MM-081).
+    fn take_quote_mermaid(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let (block_end, body) = quote_mermaid_block(lines, start)?;
+        let id = diagram_id(&body);
+        self.diagrams.insert(id.clone(), body.trim().to_string());
+        push_placeholder(&mut self.out, "mermaid", &id);
+        Some(block_end)
+    }
+
+    /// Blockquote that is exactly a table: extract it before the library sees
+    /// it. A table nested in a blockquote leaves egui_commonmark's table flag
+    /// set, and the next event makes it swallow the rest of the document (audit
+    /// T-CM-061).
+    fn take_quote_table(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let (block_end, runs) = quote_table_runs(lines, start)?;
+        let mut pos = start;
+        for run in runs {
+            let (run_start, run_end) = run.range();
+            // Quote text before the table stays a quote; the table renders at
+            // top level because the library's quote layout clips the
+            // reading-column width.
+            if run_start > pos {
+                push_verbatim_block(&mut self.out, &lines[pos..run_start]);
+            }
+            match run {
+                QuoteRun::Table { mut spec, .. } => {
+                    self.expand_table_cells(&mut spec);
+                    let id = table_id(&spec);
+                    self.tables.insert(id.clone(), spec);
+                    push_placeholder(&mut self.out, "mdtable", &id);
+                }
+                // The same rejected-table rule as the top-level path: a quote
+                // table with an invalid delimiter row must not reach the
+                // library's lenient parser. Emit the rows as an indented
+                // verbatim block.
+                QuoteRun::Rejected { body, .. } => {
+                    push_indented_block(&mut self.out, &body);
+                }
+            }
+            pos = run_end;
+        }
+        if pos < block_end {
+            push_verbatim_block(&mut self.out, &lines[pos..block_end]);
+        }
+        Some(block_end)
+    }
+
+    /// Table block: consecutive `|`-lines starting at a top-level line (GFM
+    /// headers may omit the leading pipe); block-level structures end the run.
+    /// ponytail: an emphasis header like `*a | b*` counts as a boundary and is
+    /// missed; loosen the marker set if that style shows up.
+    fn take_table(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let line = lines[start];
+        if is_block_boundary(line) || !line.contains('|') {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < lines.len() && lines[j].trim().contains('|') && !is_block_boundary(lines[j]) {
+            j += 1;
+        }
+        let block: Vec<&str> = lines[start..j].iter().map(|l| l.trim()).collect();
+        if let Some(mut spec) = parse_table_block(&block) {
+            self.expand_table_cells(&mut spec);
+            let id = table_id(&spec);
+            self.tables.insert(id.clone(), spec);
+            push_placeholder(&mut self.out, "mdtable", &id);
+            return Some(j);
+        }
+        // A table-shaped block our parser rejected (for example `-:-` in the
+        // delimiter row) must not be handed to the library, whose table parser
+        // is more lenient. Indent it into a verbatim block so it renders as
+        // literal text.
+        if rejected_table_shape(&block) {
+            push_indented_block(&mut self.out, &block);
+            return Some(j);
+        }
+        None
+    }
+
+    /// List block: a marker at column 0 opens it, indented markers nest,
+    /// indented non-markers continue the item. Claimed before paragraphs so a
+    /// bullet is never a paragraph. Items the library must own (images, raw
+    /// HTML) leave the whole block verbatim.
+    fn take_list(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let (j, spec) = parse_list_block(lines, start)?;
+        // Blocks we cannot nest (fenced code) go to the library, which renders
+        // them inside the item properly.
+        let fallback = spec
+            .items
+            .iter()
+            .any(|it| it.text.contains("![") || has_raw_html(&it.text));
+        if fallback {
+            // Fenced code already broke the block in `parse_list_block`, so
+            // every line here is prose and keeps its comments stripped like the
+            // mdlist path.
+            for l in &lines[start..j] {
+                let line = rewrite_images(&strip_html_comments(l), self.doc_dir);
+                self.out.push_str(&line);
+            }
+        } else {
+            let id = list_id(&spec);
+            self.lists.insert(id.clone(), spec);
+            push_placeholder(&mut self.out, "mdlist", &id);
+        }
+        Some(j)
+    }
+
+    /// Paragraph run starting at a paragraph line or a standalone image. A
+    /// setext underline anywhere in or after the run makes the library's heading
+    /// win, so the title and the underline are emitted as a heading placeholder.
+    fn take_paragraph(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let line = lines[start];
+        if !(is_paragraph_start(line) || is_standalone_image_start(line)) {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < lines.len() && is_paragraph_continuation(lines[j]) {
+            j += 1;
+        }
+        let setext_end = if j < lines.len() && is_setext_underline(lines[j]) {
+            Some(j + 1)
+        } else {
+            lines[start + 1..j]
+                .iter()
+                .position(|l| is_setext_underline(l))
+                .map(|k| start + 2 + k)
+        };
+        if let Some(end) = setext_end {
+            let level = setext_level(lines[end - 1]).unwrap_or(1);
+            let text = expand_links(
+                &strip_html_comments(&clean_text(&normalize_newlines(
+                    &lines[start..end - 1]
+                        .iter()
+                        .map(|l| l.trim())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ))),
+                &self.refs,
+            );
+            self.push_heading(level, text, end);
+            return Some(end);
+        }
+        // CRLF safe: each line is trimmed at its end, then joined.
+        let joined = expand_links(
+            &strip_html_comments(&clean_text(
+                &lines[start..j]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, l)| paragraph_line(l, k + 1 < j - start))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )),
+            &self.refs,
+        );
+        // A paragraph that is only one local image becomes a placeholder, like a
+        // mermaid fence. Inline images, remote/data URIs and images inside
+        // tables, lists or quotes stay on the library path.
+        if let Some((alt, target, title)) = parse_standalone_image(&joined) {
+            if is_local_image(&target) {
+                let src = self.doc_dir.join(target).to_string_lossy().into_owned();
+                let id = image_id_with_title(&src, &alt, &title);
+                self.images
+                    .insert(id.clone(), ImageSpec { src, alt, title });
+                push_placeholder(&mut self.out, "mdimg", &id);
+                return Some(j);
+            }
+        }
+        let source = rewrite_images(&joined, self.doc_dir);
+        let id = paragraph_id(&source);
+        self.paragraphs.insert(id.clone(), source);
+        push_placeholder(&mut self.out, "mdpara", &id);
+        Some(j)
+    }
+
+    /// Blockquote: one placeholder, nested depths kept so the renderer can draw
+    /// one bar per level. Lazy continuation lines are folded into the last quoted
+    /// line; complex content (fences, headings, lists, tables) keeps the library
+    /// path so those blocks keep working.
+    fn take_quote(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        strip_quote(lines[start])?;
+        let mut end = start;
+        let mut spec = QuoteSpec { lines: Vec::new() };
+        while end < lines.len() {
+            let Some((depth, rest)) = quote_parts(lines[end]) else {
+                break;
+            };
+            let text = expand_links(&strip_html_comments(&clean_text(&rest)), &self.refs);
+            spec.lines.push((depth, text));
+            end += 1;
+        }
+        let mut lazy_end = end;
+        while lazy_end < lines.len() {
+            let l = lines[lazy_end];
+            if l.trim().is_empty() || strip_quote(l).is_some() || is_block_boundary(l) {
+                break;
+            }
+            let text = expand_links(&strip_html_comments(&clean_text(l.trim())), &self.refs);
+            if let Some(last) = spec.lines.last_mut() {
+                if !last.1.is_empty() {
+                    last.1.push(' ');
+                }
+                last.1.push_str(&text);
+            }
+            lazy_end += 1;
+        }
+        let complex = spec.lines.iter().any(|(_, text)| {
+            let t = text.trim();
+            !t.is_empty() && (is_block_boundary(text) || text.contains('|'))
+        });
+        if !complex {
+            let id = quote_id(&spec);
+            self.quotes.insert(id.clone(), spec);
+            push_placeholder(&mut self.out, "mdquote", &id);
+            return Some(lazy_end);
+        }
+        // Complex quote content still goes to the library, but as one block:
+        // comments are stripped from its prose while fenced and indented code
+        // inside it stay verbatim.
+        let rewritten: Vec<String> = lines[start..lazy_end]
+            .iter()
+            .map(|l| rewrite_images(l, self.doc_dir))
+            .collect();
+        let block: Vec<&str> = rewritten.iter().map(String::as_str).collect();
+        push_verbatim_block(&mut self.out, &block);
+        Some(lazy_end)
+    }
+
+    /// ATX heading: its text goes through the prose pipeline, then the heading
+    /// placeholder replaces the line.
+    fn take_atx_heading(&mut self, lines: &[&str], start: usize) -> Option<usize> {
+        let (level, text) = atx_heading(lines[start])?;
+        let text = expand_links(
+            &strip_html_comments(&clean_text(&normalize_newlines(text))),
+            &self.refs,
+        );
+        self.push_heading(level, text, start + 1);
+        Some(start + 1)
+    }
+
+    /// Record a heading: id, table-of-contents entry, gap flags and placeholder.
+    /// `end` is the index just past the heading, so the gap below is only
+    /// reserved when content follows.
+    fn push_heading(&mut self, level: u8, text: String, end: usize) {
+        let id = heading_id(level, &text, self.heading_seq);
+        self.heading_seq += 1;
+        self.toc.push(TocEntry {
+            level,
+            text: text.clone(),
+            id: id.clone(),
+        });
+        self.headings.insert(
+            id.clone(),
+            HeadingSpec {
+                level,
+                text,
+                id: id.clone(),
+                space_before: !self.out.trim().is_empty(),
+                space_after: has_content_after(self.last_content, end),
+            },
+        );
+        push_placeholder(&mut self.out, "mdheading", &id);
+    }
+
+    /// Cells are ordinary Markdown: give them the same reference resolution and
+    /// relative-image rewrite every other line gets.
+    fn expand_table_cells(&mut self, spec: &mut TableSpec) {
+        for c in &mut spec.header {
+            *c = table_cell(c, &self.refs, self.doc_dir);
+        }
+        for row in &mut spec.rows {
+            for c in row {
+                *c = table_cell(c, &self.refs, self.doc_dir);
+            }
+        }
+    }
+
+    /// Emit one unclaimed line as prose: comments stripped, local images
+    /// rewritten, everything else left for the library.
+    fn push_plain(&mut self, line: &str) {
+        let raw = strip_prose_comments(&[line]);
+        let rewritten = rewrite_images(&raw, self.doc_dir);
+        self.out.push_str(&rewritten);
+    }
+
+    /// Emit a closed fence: a mermaid diagram or a code block, keyed by its
+    /// content id. `push_placeholder` also emits the leading blank line a type-7
+    /// HTML block needs, or the tag would be inlined.
+    fn finish_fence(&mut self, fence: &OpenFence, body: &str) {
+        if fence.info.split_whitespace().next() == Some("mermaid") {
+            let id = diagram_id(body);
+            self.diagrams.insert(id.clone(), body.trim().to_string());
+            push_placeholder(&mut self.out, "mermaid", &id);
+            return;
+        }
+        let lang = fence
+            .info
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let text = normalize_newlines(strip_one_newline(body));
+        let id = code_id(&lang, &text);
+        self.code.insert(id.clone(), CodeSpec { text, lang });
+        push_placeholder(&mut self.out, "mdcode", &id);
+    }
+}
+
 /// Extract mermaid fences, GFM tables and top-level paragraphs from `md`,
 /// rewriting relative image links against `doc_dir`.
 pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
@@ -748,27 +1158,26 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
     // document once before splitting lines. Later paths that re-normalize are
     // then no-ops.
     let md = normalize_newlines(md);
-    let mut out = String::with_capacity(md.len());
-    let mut diagrams = HashMap::new();
-    let mut tables = HashMap::new();
-    let mut lists = HashMap::new();
-    let mut paragraphs = HashMap::new();
-    let mut quotes = HashMap::new();
-    let mut images = HashMap::new();
-    let mut headings = HashMap::new();
-    let mut toc = Vec::new();
-    let mut code = HashMap::new();
-    // Occurrence counter: identical headings still get distinct ids, so each
-    // keeps its own start/EOF gap flags in the map.
-    let mut heading_seq = 0usize;
-    // (fence char, run length, info string, verbatim open line)
-    let mut open: Option<(char, usize, String, String)> = None;
-    let mut body = String::new();
     let lines: Vec<&str> = md.split_inclusive('\n').collect();
-    // Index of the last non-blank line: makes "any content after here" O(1)
-    // instead of a fresh scan per heading.
-    let last_content = lines.iter().rposition(|line| !line.trim().is_empty());
     let (refs, ref_lines) = collect_reference_definitions(&lines);
+    let mut prep = Prep {
+        out: String::with_capacity(md.len()),
+        diagrams: HashMap::new(),
+        tables: HashMap::new(),
+        lists: HashMap::new(),
+        paragraphs: HashMap::new(),
+        quotes: HashMap::new(),
+        images: HashMap::new(),
+        headings: HashMap::new(),
+        toc: Vec::new(),
+        code: HashMap::new(),
+        heading_seq: 0,
+        refs,
+        last_content: lines.iter().rposition(|line| !line.trim().is_empty()),
+        doc_dir,
+    };
+    let mut fence: Option<OpenFence> = None;
+    let mut body = String::new();
     let mut i = 0usize;
     while i < lines.len() {
         if ref_lines.contains(&i) {
@@ -776,396 +1185,44 @@ pub fn prepare(md: &str, doc_dir: &Path) -> Prepared {
             continue;
         }
         let line = lines[i];
-        let t = line.trim();
-        match open.take() {
-            None => match fence_open(line) {
-                Some((ch, len, info)) => {
-                    open = Some((ch, len, info.to_string(), line.to_string()));
-                    i += 1;
-                }
-                None => {
-                    // Footnotes are unsupported: keep a definition and its
-                    // indented continuation as literal prose so the continuation
-                    // never turns into a top-level code block (audit T-GF-011).
-                    if let Some(end) = footnote_definition_end(&lines, i) {
-                        let raw: Vec<String> = lines[i..end]
-                            .iter()
-                            .map(|l| literal_prose_line(l))
-                            .collect();
-                        let block: Vec<&str> = raw.iter().map(String::as_str).collect();
-                        let source = strip_prose_comments(&block);
-                        let source = source.trim_end_matches('\n');
-                        if !source.trim().is_empty() {
-                            let id = paragraph_id(source);
-                            paragraphs.insert(id.clone(), source.to_string());
-                            push_placeholder(&mut out, "mdpara", &id);
-                        }
-                        i = end;
-                        continue;
-                    }
-                    // Raw HTML block: the line starts with `<` at ≤3 spaces of
-                    // indent and is not an inline tag. Emit through to the next
-                    // blank line verbatim and run no Markdown logic inside, so
-                    // a spacer's blank line can never terminate the block and
-                    // expose `# …` as a heading.
-                    if opens_raw_html_block(line) {
-                        let mut j = i + 1;
-                        while j < lines.len() && !lines[j].trim().is_empty() {
-                            j += 1;
-                        }
-                        let raw = lines[i..j].iter().copied().collect::<String>();
-                        let text = html_block_text(&raw);
-                        let text = text.trim();
-                        if !text.is_empty() {
-                            let source = rewrite_images(text, doc_dir);
-                            let id = paragraph_id(&source);
-                            paragraphs.insert(id.clone(), source);
-                            push_placeholder(&mut out, "mdpara", &id);
-                        }
-                        i = j;
-                        continue;
-                    }
-                    // Blockquote that is exactly a table: extract it before the
-                    // library sees it. A table nested in a blockquote leaves
-                    // egui_commonmark's table flag set, and the next event makes
-                    // it swallow the rest of the document (audit T-CM-061).
-                    // A Mermaid fence inside a quote: extract it so the library
-                    // does not render it as a code block (audit T-MM-081).
-                    if let Some((block_end, body)) = quote_mermaid_block(&lines, i) {
-                        let id = diagram_id(&body);
-                        diagrams.insert(id.clone(), body.trim().to_string());
-                        push_placeholder(&mut out, "mermaid", &id);
-                        i = block_end;
-                        continue;
-                    }
-                    if let Some((block_end, runs)) = quote_table_runs(&lines, i) {
-                        let mut pos = i;
-                        for run in runs {
-                            let (run_start, run_end) = run.range();
-                            // Quote text before the table stays a quote; the table
-                            // renders at top level because the library's quote
-                            // layout clips the reading-column width.
-                            if run_start > pos {
-                                push_verbatim_block(&mut out, &lines[pos..run_start]);
-                            }
-                            match run {
-                                QuoteRun::Table { mut spec, .. } => {
-                                    for c in &mut spec.header {
-                                        *c = table_cell(c, &refs, doc_dir);
-                                    }
-                                    for row in &mut spec.rows {
-                                        for c in row {
-                                            *c = table_cell(c, &refs, doc_dir);
-                                        }
-                                    }
-                                    let id = table_id(&spec);
-                                    tables.insert(id.clone(), spec);
-                                    push_placeholder(&mut out, "mdtable", &id);
-                                }
-                                // The same rejected-table rule as the top-level
-                                // path: a quote table with an invalid delimiter
-                                // row must not reach the library's lenient parser.
-                                // Emit the rows as an indented verbatim block.
-                                QuoteRun::Rejected { body, .. } => {
-                                    push_indented_block(&mut out, &body);
-                                }
-                            }
-                            pos = run_end;
-                        }
-                        if pos < block_end {
-                            push_verbatim_block(&mut out, &lines[pos..block_end]);
-                        }
-                        i = block_end;
-                        continue;
-                    }
-                    // Table block: consecutive `|`-lines starting at a top-level
-                    // line (GFM headers may omit the leading pipe); block-level
-                    // structures end the run. ponytail: an emphasis header like
-                    // `*a | b*` counts as a boundary and is missed; loosen the
-                    // marker set if that style shows up.
-                    if !is_block_boundary(line) && t.contains('|') {
-                        let mut j = i + 1;
-                        while j < lines.len()
-                            && lines[j].trim().contains('|')
-                            && !is_block_boundary(lines[j])
-                        {
-                            j += 1;
-                        }
-                        let block: Vec<&str> = lines[i..j].iter().map(|l| l.trim()).collect();
-                        if let Some(mut spec) = parse_table_block(&block) {
-                            // Cells are ordinary Markdown: give them the same
-                            // relative-image rewrite every other line gets.
-                            for c in &mut spec.header {
-                                *c = table_cell(c, &refs, doc_dir);
-                            }
-                            for row in &mut spec.rows {
-                                for c in row {
-                                    *c = table_cell(c, &refs, doc_dir);
-                                }
-                            }
-                            let id = table_id(&spec);
-                            tables.insert(id.clone(), spec);
-                            push_placeholder(&mut out, "mdtable", &id);
-                            i = j;
-                            continue;
-                        }
-                        // A table-shaped block our parser rejected (for example
-                        // `-:-` in the delimiter row) must not be handed to the
-                        // library, whose table parser is more lenient. Indent it
-                        // into a verbatim block so it renders as literal text.
-                        let rejected = rejected_table_shape(&block);
-                        if rejected {
-                            push_indented_block(&mut out, &block);
-                            i = j;
-                            continue;
-                        }
-                    }
-                    // List block: a marker at column 0 opens it, indented
-                    // markers nest, indented non-markers continue the item.
-                    // Claimed before paragraphs so a bullet is never a
-                    // paragraph. Items the library must own (images, raw HTML)
-                    // leave the whole block verbatim.
-                    if let Some((j, spec)) = parse_list_block(&lines, i) {
-                        // Blocks we cannot nest (fenced code) go to the library,
-                        // which renders them inside the item properly.
-                        let fallback = spec
-                            .items
-                            .iter()
-                            .any(|it| it.text.contains("![") || has_raw_html(&it.text));
-                        if fallback {
-                            // Fenced code already broke the block in
-                            // `parse_list_block`, so every line here is prose and
-                            // keeps its comments stripped like the mdlist path.
-                            for l in &lines[i..j] {
-                                out.push_str(&rewrite_images(&strip_html_comments(l), doc_dir));
-                            }
-                        } else {
-                            let id = list_id(&spec);
-                            lists.insert(id.clone(), spec);
-                            push_placeholder(&mut out, "mdlist", &id);
-                        }
-                        i = j;
-                        continue;
-                    }
-                    // Not a table (or malformed delimiter): emit as before.
-                    // A paragraph is claimed only after table detection, so the
-                    // two never cover the same lines.
-                    if is_paragraph_start(line) || is_standalone_image_start(line) {
-                        let mut j = i + 1;
-                        while j < lines.len() && is_paragraph_continuation(lines[j]) {
-                            j += 1;
-                        }
-                        // A setext underline anywhere in/after the run makes the
-                        // library's heading win: emit the title and underline
-                        // verbatim, wrapped in spacers like ATX headings.
-                        let setext_end = if j < lines.len() && is_setext_underline(lines[j]) {
-                            Some(j + 1)
-                        } else {
-                            lines[i + 1..j]
-                                .iter()
-                                .position(|l| is_setext_underline(l))
-                                .map(|k| i + 2 + k)
-                        };
-                        if let Some(end) = setext_end {
-                            let level = setext_level(lines[end - 1]).unwrap_or(1);
-                            let text = expand_links(
-                                &strip_html_comments(&clean_text(&normalize_newlines(
-                                    &lines[i..end - 1]
-                                        .iter()
-                                        .map(|l| l.trim())
-                                        .collect::<Vec<_>>()
-                                        .join(" "),
-                                ))),
-                                &refs,
-                            );
-                            let id = heading_id(level, &text, heading_seq);
-                            heading_seq += 1;
-                            toc.push(TocEntry {
-                                level,
-                                text: text.clone(),
-                                id: id.clone(),
-                            });
-                            headings.insert(
-                                id.clone(),
-                                HeadingSpec {
-                                    level,
-                                    text,
-                                    id: id.clone(),
-                                    space_before: !out.trim().is_empty(),
-                                    space_after: has_content_after(last_content, end),
-                                },
-                            );
-                            push_placeholder(&mut out, "mdheading", &id);
-                            i = end;
-                            continue;
-                        }
-                        // CRLF safe: each line is trimmed at its end, then joined.
-                        let joined = expand_links(
-                            &strip_html_comments(&clean_text(
-                                &lines[i..j]
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(k, l)| paragraph_line(l, k + 1 < j - i))
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            )),
-                            &refs,
-                        );
-                        // A paragraph that is only one local image becomes a
-                        // placeholder, like a mermaid fence. Inline images,
-                        // remote/data URIs and images inside tables, lists or
-                        // quotes stay on the library path.
-                        if let Some((alt, target, title)) = parse_standalone_image(&joined) {
-                            if is_local_image(&target) {
-                                let src = doc_dir.join(target).to_string_lossy().into_owned();
-                                let id = image_id_with_title(&src, &alt, &title);
-                                images.insert(id.clone(), ImageSpec { src, alt, title });
-                                push_placeholder(&mut out, "mdimg", &id);
-                                i = j;
-                                continue;
-                            }
-                        }
-                        let source = rewrite_images(&joined, doc_dir);
-                        let id = paragraph_id(&source);
-                        paragraphs.insert(id.clone(), source);
-                        push_placeholder(&mut out, "mdpara", &id);
-                        i = j;
-                        continue;
-                    }
-                    // Blockquote: one placeholder, nested depths kept so the
-                    // renderer can draw one bar per level. Lazy continuation
-                    // lines are folded into the last quoted line.
-                    if strip_quote(line).is_some() {
-                        let mut end = i;
-                        let mut spec = QuoteSpec { lines: Vec::new() };
-                        while end < lines.len() {
-                            let Some((depth, rest)) = quote_parts(lines[end]) else {
-                                break;
-                            };
-                            spec.lines.push((
-                                depth,
-                                expand_links(&strip_html_comments(&clean_text(&rest)), &refs),
-                            ));
-                            end += 1;
-                        }
-                        let mut lazy_end = end;
-                        while lazy_end < lines.len() {
-                            let l = lines[lazy_end];
-                            if l.trim().is_empty()
-                                || strip_quote(l).is_some()
-                                || is_block_boundary(l)
-                            {
-                                break;
-                            }
-                            if let Some(last) = spec.lines.last_mut() {
-                                if !last.1.is_empty() {
-                                    last.1.push(' ');
-                                }
-                                last.1.push_str(&expand_links(
-                                    &strip_html_comments(&clean_text(l.trim())),
-                                    &refs,
-                                ));
-                            }
-                            lazy_end += 1;
-                        }
-                        // Complex quote content (fences, headings, lists,
-                        // tables) keeps the library path so those blocks keep
-                        // working; plain/nested text uses the quote renderer.
-                        let complex = spec.lines.iter().any(|(_, text)| {
-                            let t = text.trim();
-                            !t.is_empty() && (is_block_boundary(text) || text.contains('|'))
-                        });
-                        if !complex {
-                            let id = quote_id(&spec);
-                            quotes.insert(id.clone(), spec);
-                            push_placeholder(&mut out, "mdquote", &id);
-                            i = lazy_end;
-                            continue;
-                        }
-                        // Complex quote content still goes to the library, but as
-                        // one block: comments are stripped from its prose while
-                        // fenced and indented code inside it stay verbatim.
-                        let rewritten: Vec<String> = lines[i..lazy_end]
-                            .iter()
-                            .map(|l| rewrite_images(l, doc_dir))
-                            .collect();
-                        let block: Vec<&str> = rewritten.iter().map(String::as_str).collect();
-                        push_verbatim_block(&mut out, &block);
-                        i = lazy_end;
-                        continue;
-                    }
-                    if let Some((level, text)) = atx_heading(line) {
-                        let text = expand_links(
-                            &strip_html_comments(&clean_text(&normalize_newlines(text))),
-                            &refs,
-                        );
-                        let id = heading_id(level, &text, heading_seq);
-                        heading_seq += 1;
-                        toc.push(TocEntry {
-                            level,
-                            text: text.clone(),
-                            id: id.clone(),
-                        });
-                        headings.insert(
-                            id.clone(),
-                            HeadingSpec {
-                                level,
-                                text,
-                                id: id.clone(),
-                                space_before: !out.trim().is_empty(),
-                                space_after: has_content_after(last_content, i + 1),
-                            },
-                        );
-                        push_placeholder(&mut out, "mdheading", &id);
-                        i += 1;
-                        continue;
-                    }
-                    let raw = strip_prose_comments(&[line]);
-                    out.push_str(&rewrite_images(&raw, doc_dir));
-                    i += 1;
-                }
-            },
-            Some((ch, len, info, oline)) => {
-                if is_close(line, ch, len) {
-                    if info.split_whitespace().next() == Some("mermaid") {
-                        let id = diagram_id(&body);
-                        diagrams.insert(id.clone(), body.trim().to_string());
-                        // `push_placeholder` also emits the leading blank line a
-                        // type-7 HTML block needs, or the tag would be inlined.
-                        push_placeholder(&mut out, "mermaid", &id);
-                    } else {
-                        let lang = info.split_whitespace().next().unwrap_or("").to_string();
-                        let text = normalize_newlines(strip_one_newline(&body));
-                        let id = code_id(&lang, &text);
-                        code.insert(id.clone(), CodeSpec { text, lang });
-                        push_placeholder(&mut out, "mdcode", &id);
-                    }
-                    body.clear();
-                } else {
-                    body.push_str(line);
-                    open = Some((ch, len, info, oline));
-                }
-                i += 1;
+        if let Some(open) = fence.take() {
+            if is_close(line, open.ch, open.len) {
+                prep.finish_fence(&open, &body);
+                body.clear();
+            } else {
+                body.push_str(line);
+                fence = Some(open);
             }
+            i += 1;
+        } else if let Some((ch, len, info)) = fence_open(line) {
+            fence = Some(OpenFence {
+                ch,
+                len,
+                info: info.to_string(),
+                open_line: line.to_string(),
+            });
+            i += 1;
+        } else {
+            i = prep.take_block(&lines, i);
         }
     }
     // Unclosed fence at EOF: emit as ordinary fenced text, never drop content.
-    if let Some((_, _, _, oline)) = open {
-        out.push_str(&oline);
-        out.push_str(&body);
+    if let Some(open) = fence {
+        prep.out.push_str(&open.open_line);
+        prep.out.push_str(&body);
     }
 
     Prepared {
-        markdown: out,
-        diagrams,
-        tables,
-        lists,
-        paragraphs,
-        quotes,
-        images,
-        headings,
-        toc,
-        code,
+        markdown: prep.out,
+        diagrams: prep.diagrams,
+        tables: prep.tables,
+        lists: prep.lists,
+        paragraphs: prep.paragraphs,
+        quotes: prep.quotes,
+        images: prep.images,
+        headings: prep.headings,
+        toc: prep.toc,
+        code: prep.code,
     }
 }
 
