@@ -2339,6 +2339,16 @@ fn rewrite_images(rest: &str, doc_dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Every extracted paragraph's source, joined in map order, for assertions
+    /// that only care about the visible prose.
+    pub(super) fn prose_text(p: &super::Prepared) -> String {
+        p.paragraphs
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     mod quote_table {
         use super::super::prepare;
 
@@ -2622,10 +2632,17 @@ mod tests {
             // CommonMark: a backtick fence's info string may not contain a
             // backtick; the line is ordinary text, not a fence opener.
             assert_eq!(open_fence("``` `not a fence`"), None);
+        }
+
+        #[test]
+        fn tilde_fence_info_string_may_contain_a_backtick() {
+            assert!(open_fence("~~~ `ok`").is_some());
+        }
+
+        #[test]
+        fn three_or_more_markers_open_a_fence() {
             assert!(open_fence("```rust").is_some());
             assert!(open_fence("````").is_some());
-            // Tilde fences may carry backticks in the info string.
-            assert!(open_fence("~~~ `ok`").is_some());
         }
 
         #[test]
@@ -2742,7 +2759,7 @@ mod tests {
         }
 
         #[test]
-        fn id_is_stable_and_content_sensitive() {
+        fn diagram_id_is_stable_and_content_sensitive() {
             assert_eq!(
                 diagram_id("graph TD; A-->B;"),
                 diagram_id("graph TD; A-->B;")
@@ -2980,13 +2997,22 @@ mod tests {
 
         #[test]
         fn delimiter_cells_must_be_hyphens_with_optional_edge_colons() {
-            assert!(is_delim_cell("---"));
-            assert!(is_delim_cell(":--"));
-            assert!(is_delim_cell("--:"));
-            assert!(is_delim_cell(":-:"));
-            assert!(!is_delim_cell("-:-"));
-            assert!(!is_delim_cell(""));
-            assert!(!is_delim_cell("--x"));
+            for cell in ["---", ":--", "--:", ":-:"] {
+                assert!(
+                    is_delim_cell(cell),
+                    "{cell:?} must parse as a delimiter cell"
+                );
+            }
+            for cell in ["-:-", "", "--x"] {
+                assert!(
+                    !is_delim_cell(cell),
+                    "{cell:?} must not parse as a delimiter cell"
+                );
+            }
+        }
+
+        #[test]
+        fn parse_table_block_rejects_an_invalid_delimiter_cell() {
             assert_eq!(
                 parse_table_block(&["| a | b |", "| :-: | -:- |", "| 1 | 2 |"]),
                 None
@@ -3018,11 +3044,17 @@ mod tests {
                 "list | item"
             );
             assert!(p.markdown.contains("> q | r"));
+        }
+
+        #[test]
+        fn indented_code_after_a_row_is_not_a_data_row() {
             // Indented code after a row is a new block, not a data row.
-            let md2 = "| a | b |\n|---|---|\n| 1 | 2 |\n    | code |\n";
-            let p2 = prepare(md2, Path::new("/d"));
-            assert_eq!(p2.tables.values().next().unwrap().rows.len(), 1);
-            assert!(p2.markdown.contains("| code |"));
+            let p = prepare(
+                "| a | b |\n|---|---|\n| 1 | 2 |\n    | code |\n",
+                Path::new("/d"),
+            );
+            assert_eq!(p.tables.values().next().unwrap().rows.len(), 1);
+            assert!(p.markdown.contains("| code |"));
         }
 
         #[test]
@@ -3588,6 +3620,7 @@ mod tests {
 
     mod headings {
         use super::super::*;
+        use super::prose_text;
 
         fn only(p: &Prepared) -> &HeadingSpec {
             assert_eq!(p.headings.len(), 1, "{:?}", p.headings);
@@ -3755,12 +3788,7 @@ mod tests {
                 "<div align=\"center\">\n  <strong>Centered bold in div</strong><br>\n  <em>emphasis</em> and <mark>mark</mark> and <abbr title=\"HyperText Markup Language\">HTML</abbr>\n</div>\n",
                 Path::new("/d"),
             );
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             for needle in ["Centered bold in div", "emphasis", "mark", "HTML"] {
                 assert!(prose.contains(needle), "missing {needle:?} in {prose:?}");
             }
@@ -3774,12 +3802,7 @@ mod tests {
                 "<details open>\n<summary><b>Open by default</b></summary>\n\nbody\n\n</details>\n",
                 Path::new("/d"),
             );
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             assert!(prose.contains("Open by default"), "{prose:?}");
         }
 
@@ -3789,12 +3812,7 @@ mod tests {
                 "<div>\n**No blank line: should remain literal asterisks**\n</div>\n",
                 Path::new("/d"),
             );
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             assert!(
                 prose.contains("\\*\\*No blank line: should remain literal asterisks\\*\\*"),
                 "Markdown must stay escaped: {prose:?}"
@@ -3813,21 +3831,11 @@ mod tests {
                 "<table>\n<tr><td>H1</td><td>Cell</td></tr>\n</table>\n",
                 Path::new("/d"),
             );
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             assert!(prose.contains("H1\nCell"), "cells ran together: {prose:?}");
 
             let p = prepare("<p>one</p><p>two</p>\n", Path::new("/d"));
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             assert!(
                 prose.contains("one\ntwo"),
                 "paragraphs ran together: {prose:?}"
@@ -3851,7 +3859,7 @@ mod tests {
                 "<div class=\"never-closed\"\n<!-- unclosed comment? no, closed -->\n<![CDATA[ cdata block ]]>\n<?php echo \"processing instruction\"; ?>\n<!DOCTYPE html>\n",
             ] {
                 let p = prepare(md, Path::new("/d"));
-                let prose = p.paragraphs.values().cloned().collect::<Vec<_>>().join("\n");
+                let prose = prose_text(&p);
                 for needle in [
                     "__xss_script",
                     "background: red",
@@ -3945,6 +3953,7 @@ mod tests {
 
     mod links {
         use super::super::*;
+        use super::prose_text;
 
         #[test]
         fn reference_links_resolve_and_definitions_disappear() {
@@ -4050,12 +4059,7 @@ mod tests {
         fn footnote_definition_with_fenced_continuation_renders_as_prose() {
             let md = "first[^1], second[^long].\n\n[^1]: Simple footnote.\n[^long]: Footnote with multiple blocks.\n\n    Indented continuation paragraph.\n\n    ```js\n    console.log(\"code in footnote\");\n    ```\n";
             let p = prepare(md, Path::new("/d"));
-            let prose = p
-                .paragraphs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let prose = prose_text(&p);
             for needle in [
                 "[^1]: Simple footnote.",
                 "[^long]: Footnote with multiple blocks.",
@@ -4338,32 +4342,35 @@ mod tests {
             assert_eq!(text.len() as u64, MAX_DOC_BYTES);
         }
 
+        #[cfg(unix)]
         #[test]
         fn fifo_document_is_rejected_instead_of_blocking() {
             let dir = std::env::temp_dir().join(format!("jiaoren-fifo-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let fifo = dir.join("pipe.md");
-            let made = std::process::Command::new("mkfifo")
+            // Unix only: a missing `mkfifo` is a broken environment, not a skip.
+            // Passing here without asserting would hide the guard this covers.
+            let status = std::process::Command::new("mkfifo")
                 .arg(&fifo)
                 .status()
-                .is_ok_and(|s| s.success());
-            if !made {
-                eprintln!("mkfifo unavailable; skipping");
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
+                .expect("mkfifo is required to create the FIFO under test");
+            assert!(
+                status.success(),
+                "mkfifo failed to create the FIFO under test"
+            );
             let err = read_doc(&fifo).unwrap_err();
+            let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 err.to_string().contains("not a regular file"),
                 "FIFO must be rejected before opening it: {err}"
             );
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
 
 #[cfg(test)]
 mod audit_regressions {
+    use super::tests::prose_text;
     use super::{prepare, quote_id, read_doc, QuoteSpec};
     use std::path::Path;
 
@@ -4387,12 +4394,7 @@ mod audit_regressions {
     fn conformance_fixture_raw_html_and_footnotes_keep_their_text() {
         let md = include_str!("../docs/audit/audit-01-conformance.md");
         let p = prepare(md, Path::new("/d"));
-        let prose = p
-            .paragraphs
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prose = prose_text(&p);
         for needle in [
             "Centered bold in div",               // T-CM-090
             "No blank line",                      // T-CM-091

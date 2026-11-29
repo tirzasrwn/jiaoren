@@ -1913,6 +1913,14 @@ mod tests {
     mod parse {
         use super::super::*;
 
+        /// Visible text of `src` after inline parsing, for whole-string asserts.
+        fn joined(src: &str) -> String {
+            parse_inline(src)
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+        }
+
         #[test]
         fn parses_the_supported_inline_styles() {
             let runs = parse_inline("a **b** c *d* e `f` g ~~h~~ [i](https://x)");
@@ -2025,12 +2033,6 @@ mod tests {
 
         #[test]
         fn decodes_html_entities_in_text_runs() {
-            let joined = |s: &str| {
-                parse_inline(s)
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<String>()
-            };
             assert_eq!(joined("AT&amp;T"), "AT&T");
             assert_eq!(joined("&lt;b&gt;"), "<b>");
             assert_eq!(joined("a&nbsp;b"), "a b");
@@ -2043,12 +2045,6 @@ mod tests {
 
         #[test]
         fn decodes_numeric_and_common_named_entities() {
-            let joined = |s: &str| {
-                parse_inline(s)
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<String>()
-            };
             assert_eq!(joined("&copy; &#35; &#x1F600;"), "© # 😀");
             assert_eq!(joined("&#X41;"), "A");
             assert_eq!(joined("&mdash; &ndash; &hellip;"), "— – …");
@@ -2066,12 +2062,6 @@ mod tests {
 
         #[test]
         fn windows_1252_numeric_references_remap() {
-            let joined = |s: &str| {
-                parse_inline(s)
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<String>()
-            };
             assert_eq!(joined("&#128;"), "€");
             assert_eq!(joined("&#150;"), "–");
             assert_eq!(joined("&#159;"), "Ÿ");
@@ -2080,12 +2070,6 @@ mod tests {
 
         #[test]
         fn malformed_numeric_entities_stay_literal() {
-            let joined = |s: &str| {
-                parse_inline(s)
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<String>()
-            };
             assert_eq!(joined("&#;"), "&#;");
             assert_eq!(joined("&#x;"), "&#x;");
             assert_eq!(joined("&#35"), "&#35");
@@ -2093,12 +2077,6 @@ mod tests {
 
         #[test]
         fn escaped_entity_decodes_once_and_bare_ampersand_survives() {
-            let joined = |s: &str| {
-                parse_inline(s)
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<String>()
-            };
             assert_eq!(joined("&amp;lt;"), "&lt;");
             assert_eq!(joined("Tom & Jerry"), "Tom & Jerry");
         }
@@ -2396,17 +2374,11 @@ mod tests {
         use super::super::*;
 
         #[test]
-        fn lines_touching_a_split_token_are_not_stretched() {
+        fn touches_split_detects_pieces_on_this_or_the_next_line() {
             let split = [false, true, true, false];
             assert!(touches_split(&split, &[1, 2], None)); // holds split pieces
             assert!(touches_split(&split, &[0], Some(&[1]))); // next line starts it
             assert!(!touches_split(&split, &[0], Some(&[3])));
-            assert_eq!(justified_grow(true, false, 50.0, 1, true, 20.0), 0.0);
-            assert_eq!(justified_grow(true, false, 50.0, 2, false, 20.0), 25.0);
-            assert_eq!(justified_grow(true, true, 50.0, 2, false, 20.0), 0.0); // last line
-
-            // draw_left
-            assert_eq!(justified_grow(false, false, 50.0, 2, false, 20.0), 0.0);
         }
 
         #[test]
@@ -2418,6 +2390,11 @@ mod tests {
             // last line and split-token lines still 0
             assert_eq!(justified_grow(true, true, 10.0, 2, false, 8.8), 0.0);
             assert_eq!(justified_grow(true, false, 10.0, 2, true, 8.8), 0.0);
+            // One stretchable gap takes the whole extra; a lone gap is capped too.
+            assert_eq!(justified_grow(true, false, 50.0, 1, false, 20.0), 0.0);
+            assert_eq!(justified_grow(true, false, 50.0, 2, false, 20.0), 25.0);
+            // Ragged mode (`draw_left`) never grows a gap.
+            assert_eq!(justified_grow(false, false, 50.0, 2, false, 20.0), 0.0);
         }
     }
 

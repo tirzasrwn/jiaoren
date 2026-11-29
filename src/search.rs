@@ -389,6 +389,12 @@ mod tests {
             s.set_pattern(["anything"], "");
             assert_eq!(s.status_text(), None);
             assert!(s.hits.is_empty());
+        }
+
+        #[test]
+        fn stepping_without_hits_keeps_the_current_match() {
+            let mut s = SearchState::default();
+            s.set_pattern(["anything"], "missing");
             s.next();
             assert_eq!(s.current_match, 0);
         }
