@@ -17,7 +17,8 @@ use image::RgbaImage;
 use crate::doc::ImageSpec;
 
 use super::geometry::{
-    clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, zoom_anchored,
+    clamp_pan, image_display_size, popup_fit_size, popup_zoom_after_keys, popup_zoom_input,
+    zoom_anchored,
 };
 use super::table::table_pad;
 use super::{catch_worker, lock, MAX_WORKERS};
@@ -458,49 +459,11 @@ impl ImageUi {
             self.note_popup_closed(ctx, ctrl_c);
             return;
         }
-        let (plus, minus, wheel_up, wheel_down, h, l, j, k, zero, fit) = ctx.input(|i| {
-            // Read wheel notches, not `smooth_scroll_delta`: the smoothed value
-            // spans many frames and would multiply one notch into many steps.
-            let (mut up, mut down) = (false, false);
-            for event in &i.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    up |= delta.y > 0.0;
-                    down |= delta.y < 0.0;
-                }
-            }
-            (
-                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                i.key_pressed(egui::Key::Minus),
-                up,
-                down,
-                i.key_pressed(egui::Key::H),
-                i.key_pressed(egui::Key::L),
-                i.key_pressed(egui::Key::J),
-                i.key_pressed(egui::Key::K),
-                i.key_pressed(egui::Key::Num0),
-                i.key_pressed(egui::Key::A),
-            )
-        });
-        let steps = i32::from(plus || wheel_up) - i32::from(minus || wheel_down);
+        let (steps, zero, fit, key_pan) = popup_zoom_input(ctx);
         let zoom_before = zoom;
         let reset = zero || fit;
         zoom = popup_zoom_after_keys(zoom, steps, reset);
-        pan += egui::vec2(
-            if l {
-                40.0
-            } else if h {
-                -40.0
-            } else {
-                0.0
-            },
-            if j {
-                40.0
-            } else if k {
-                -40.0
-            } else {
-                0.0
-            },
-        );
+        pan += key_pan;
 
         let Some(key) = self.image_key(&id).cloned() else {
             self.note_popup_closed(ctx, false);
@@ -540,57 +503,9 @@ impl ImageUi {
             pan = zoom_anchored(pan, anchor, old_size, image);
         }
         pan = clamp_pan(pan, image, view);
-        let dimmed = egui::Area::new(egui::Id::new("jiaoren-image-popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen, egui::Sense::click());
-                let painter = ui.painter().clone();
-                painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                // The popup panel stays; only the inner padding is gone. No
-                // border: the panel fill alone frames the picture.
-                painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
-                let drag = ui.interact(
-                    view_rect,
-                    egui::Id::new("jiaoren-image-popup-drag"),
-                    egui::Sense::drag(),
-                );
-                let dragging = drag.dragged();
-                if dragging {
-                    pan = clamp_pan(pan + drag.drag_delta(), image, view);
-                }
-                drag.on_hover_cursor(if dragging {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-                let clipped = painter.with_clip_rect(view_rect);
-                let image_rect = egui::Rect::from_min_size(view_rect.min + pan, image);
-                match &state {
-                    LoadState::Ready(entry) => {
-                        clipped.image(
-                            entry.handle.id(),
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    LoadState::Failed(msg) => {
-                        let galley = clipped.layout(
-                            format!("image error: {}: {msg}", spec.src),
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::RED,
-                            dw.max(1.0),
-                        );
-                        clipped.galley(image_rect.min, galley, egui::Color32::RED);
-                    }
-                    LoadState::Pending => draw_loading_rect(&clipped, image_rect),
-                }
-                response.clicked()
-            })
-            .inner;
+        let dimmed = paint_popup(
+            ctx, screen, panel, view_rect, view, image, &mut pan, &state, &spec,
+        );
 
         pan = clamp_pan(pan, image, view);
         self.popup = Some(PopupState { id, zoom, pan });
@@ -825,6 +740,77 @@ impl ImageUi {
         // the reason. The author's alt text stands in for the missing picture.
         ui.colored_label(egui::Color32::RED, error_label(spec, msg));
     }
+}
+
+/// Paint one frame of the overlay: dimmed background, popup panel, drag pan and
+/// the picture (or its error/loading placeholder). Returns whether the dimmed
+/// background was clicked, which the caller reads as "close".
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one frame of overlay geometry and load state"
+)]
+fn paint_popup(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    panel: egui::Rect,
+    view_rect: egui::Rect,
+    view: egui::Vec2,
+    image: egui::Vec2,
+    pan: &mut egui::Vec2,
+    state: &LoadState,
+    spec: &ImageSpec,
+) -> bool {
+    egui::Area::new(egui::Id::new("jiaoren-image-popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, egui::Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            // The popup panel stays; only the inner padding is gone. No border:
+            // the panel fill alone frames the picture.
+            painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
+            let drag = ui.interact(
+                view_rect,
+                egui::Id::new("jiaoren-image-popup-drag"),
+                egui::Sense::drag(),
+            );
+            let dragging = drag.dragged();
+            if dragging {
+                *pan = clamp_pan(*pan + drag.drag_delta(), image, view);
+            }
+            drag.on_hover_cursor(if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+            let clipped = painter.with_clip_rect(view_rect);
+            let image_rect = egui::Rect::from_min_size(view_rect.min + *pan, image);
+            match state {
+                LoadState::Ready(entry) => {
+                    clipped.image(
+                        entry.handle.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                LoadState::Failed(msg) => {
+                    let galley = clipped.layout(
+                        format!("image error: {}: {msg}", spec.src),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::RED,
+                        image.x.max(1.0),
+                    );
+                    clipped.galley(image_rect.min, galley, egui::Color32::RED);
+                }
+                LoadState::Pending => draw_loading_rect(&clipped, image_rect),
+            }
+            response.clicked()
+        })
+        .inner
 }
 
 /// Error line for a missing or undecodable image: the path, the reason and the

@@ -447,6 +447,52 @@ pub(crate) fn popup_zoom_step(zoom: f32, delta: i32) -> f32 {
     (zoom + delta as f32 * 0.25).clamp(1.0, 3.0)
 }
 
+/// One frame of overlay zoom input: the wheel/`+`/`-` step count, whether `0`
+/// (reset) or `a` (fit) was pressed, and the `h`/`l`/`j`/`k` pan delta. Shared
+/// by both overlays; the wheel is read as notches, never as the smoothed
+/// scroll delta that spans many frames.
+pub(crate) fn popup_zoom_input(ctx: &egui::Context) -> (i32, bool, bool, egui::Vec2) {
+    let (plus, minus, wheel_up, wheel_down, h, l, j, k, zero, fit) = ctx.input(|i| {
+        let (mut up, mut down) = (false, false);
+        for event in &i.events {
+            if let egui::Event::MouseWheel { delta, .. } = event {
+                up |= delta.y > 0.0;
+                down |= delta.y < 0.0;
+            }
+        }
+        (
+            i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+            i.key_pressed(egui::Key::Minus),
+            up,
+            down,
+            i.key_pressed(egui::Key::H),
+            i.key_pressed(egui::Key::L),
+            i.key_pressed(egui::Key::J),
+            i.key_pressed(egui::Key::K),
+            i.key_pressed(egui::Key::Num0),
+            i.key_pressed(egui::Key::A),
+        )
+    });
+    let steps = i32::from(plus || wheel_up) - i32::from(minus || wheel_down);
+    let pan = egui::vec2(
+        if l {
+            40.0
+        } else if h {
+            -40.0
+        } else {
+            0.0
+        },
+        if j {
+            40.0
+        } else if k {
+            -40.0
+        } else {
+            0.0
+        },
+    );
+    (steps, zero, fit, pan)
+}
+
 /// Popup zoom after a key frame: `0` and `a` both reset to 1×, while the
 /// wheel/`+`/`-` steps still apply otherwise.
 pub(crate) fn popup_zoom_after_keys(zoom: f32, steps: i32, reset: bool) -> f32 {

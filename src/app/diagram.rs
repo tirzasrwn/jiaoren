@@ -10,7 +10,7 @@ use crate::mermaid::{parse_svg_size, Renderer, Theme};
 
 use super::geometry::{
     bucket_for_scale, bucket_scale, clamp_pan, diagram_inline_size, keep_bucket, popup_fit_size,
-    popup_zoom_after_keys, raster_key, reanchor, zoom_anchored, RasterKey,
+    popup_zoom_after_keys, popup_zoom_input, raster_key, reanchor, zoom_anchored, RasterKey,
 };
 use super::raster::{rasterize, Raster, RasterJob};
 use super::table::table_pad;
@@ -713,34 +713,14 @@ impl DiagramUi {
                 }
             },
         };
-        let (esc, quit_key, ctrl_c, plus, minus, wheel_up, wheel_down, h, l, j, k, zero, fit) = ctx
-            .input(|i| {
-                // Read wheel notches, not `smooth_scroll_delta`: the smoothed value
-                // spans many frames and would multiply one notch into many steps.
-                let (mut up, mut down) = (false, false);
-                for event in &i.events {
-                    if let egui::Event::MouseWheel { delta, .. } = event {
-                        up |= delta.y > 0.0;
-                        down |= delta.y < 0.0;
-                    }
-                }
-                (
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Q) && !i.modifiers.any(),
-                    (i.key_pressed(egui::Key::C) && (i.modifiers.command || i.modifiers.ctrl))
-                        || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                    i.key_pressed(egui::Key::Minus),
-                    up,
-                    down,
-                    i.key_pressed(egui::Key::H),
-                    i.key_pressed(egui::Key::L),
-                    i.key_pressed(egui::Key::J),
-                    i.key_pressed(egui::Key::K),
-                    i.key_pressed(egui::Key::Num0),
-                    i.key_pressed(egui::Key::A),
-                )
-            });
+        let (esc, quit_key, ctrl_c) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Q) && !i.modifiers.any(),
+                (i.key_pressed(egui::Key::C) && (i.modifiers.command || i.modifiers.ctrl))
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            )
+        });
         if esc || quit_key || ctrl_c {
             self.popup = None;
             self.popup_closed_at = Some(input_time);
@@ -757,26 +737,11 @@ impl DiagramUi {
             });
             return;
         }
-        let steps = i32::from(plus || wheel_up) - i32::from(minus || wheel_down);
+        let (steps, zero, fit, key_pan) = popup_zoom_input(ctx);
         let zoom_before = zoom;
         let reset = zero || fit;
         zoom = popup_zoom_after_keys(zoom, steps, reset);
-        pan += egui::vec2(
-            if l {
-                40.0
-            } else if h {
-                -40.0
-            } else {
-                0.0
-            },
-            if j {
-                40.0
-            } else if k {
-                -40.0
-            } else {
-                0.0
-            },
-        );
+        pan += key_pan;
 
         let (iw, ih) = match &svg {
             Some(svg) => self
@@ -829,80 +794,18 @@ impl DiagramUi {
             pan = zoom_anchored(pan, anchor, old_size, image);
         }
         pan = clamp_pan(pan, image, view);
-        let dimmed = egui::Area::new(egui::Id::new("jiaoren-diagram-popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                let response = ui.allocate_rect(screen, egui::Sense::click());
-                let painter = ui.painter().clone();
-                painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
-                // The popup panel stays; only the inner padding is gone. No
-                // border: the panel fill alone frames the picture.
-                painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
-                let drag = ui.interact(
-                    view_rect,
-                    egui::Id::new("jiaoren-diagram-popup-drag"),
-                    egui::Sense::drag(),
-                );
-                let dragging = drag.dragged();
-                if dragging {
-                    pan = clamp_pan(pan + drag.drag_delta(), image, view);
-                }
-                drag.on_hover_cursor(if dragging {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-                let clipped = painter.with_clip_rect(view_rect);
-                let image_rect = egui::Rect::from_min_size(view_rect.min + pan, image);
-                match &draw {
-                    RasterDraw::Ready(tex) => {
-                        clipped.image(
-                            tex.id(),
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    RasterDraw::Failed(msg) => {
-                        let galley = clipped.layout(
-                            format!("diagram error: {msg}"),
-                            egui::FontId::proportional(14.0),
-                            egui::Color32::RED,
-                            dw.max(1.0),
-                        );
-                        clipped.galley(image_rect.min, galley, egui::Color32::RED);
-                        if let Some(src) = self.sources.get(&id) {
-                            let galley = clipped.layout(
-                                src.clone(),
-                                egui::FontId::monospace(12.0),
-                                egui::Color32::from_gray(180),
-                                dw.max(1.0),
-                            );
-                            clipped.galley(
-                                image_rect.min + egui::vec2(0.0, 20.0),
-                                galley,
-                                egui::Color32::from_gray(180),
-                            );
-                        }
-                    }
-                    RasterDraw::Pending => {
-                        clipped.rect_filled(image_rect, 0.0, egui::Color32::from_gray(40));
-                        clipped.text(
-                            image_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "rendering diagram…",
-                            egui::FontId::proportional(16.0),
-                            egui::Color32::from_gray(180),
-                        );
-                    }
-                }
-                response.clicked()
-            })
-            .inner;
-
+        let dimmed = paint_popup(
+            ctx,
+            screen,
+            panel,
+            view_rect,
+            view,
+            image,
+            &mut pan,
+            &draw,
+            &self.sources,
+            &id,
+        );
         pan = clamp_pan(pan, image, view);
         self.popup = Some(PopupState { id, zoom, pan });
         // A click on the dim background outside the popup window closes it.
@@ -955,6 +858,101 @@ impl DiagramUi {
         );
         draw_placeholder_box(ui, rect);
     }
+}
+
+/// Paint one frame of the diagram overlay: dimmed background, popup panel,
+/// drag pan and the raster, error (with its source) or pending placeholder.
+/// Returns whether the dimmed background was clicked, which the caller reads as
+/// "close".
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one frame of overlay geometry, raster state and sources"
+)]
+fn paint_popup(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    panel: egui::Rect,
+    view_rect: egui::Rect,
+    view: egui::Vec2,
+    image: egui::Vec2,
+    pan: &mut egui::Vec2,
+    draw: &RasterDraw,
+    sources: &HashMap<String, String>,
+    id: &str,
+) -> bool {
+    egui::Area::new(egui::Id::new("jiaoren-diagram-popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let response = ui.allocate_rect(screen, egui::Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(160));
+            // The popup panel stays; only the inner padding is gone. No border:
+            // the panel fill alone frames the picture.
+            painter.rect_filled(panel, 0.0, ui.visuals().window_fill);
+            let drag = ui.interact(
+                view_rect,
+                egui::Id::new("jiaoren-diagram-popup-drag"),
+                egui::Sense::drag(),
+            );
+            let dragging = drag.dragged();
+            if dragging {
+                *pan = clamp_pan(*pan + drag.drag_delta(), image, view);
+            }
+            drag.on_hover_cursor(if dragging {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+            let clipped = painter.with_clip_rect(view_rect);
+            let image_rect = egui::Rect::from_min_size(view_rect.min + *pan, image);
+            match draw {
+                RasterDraw::Ready(tex) => {
+                    clipped.image(
+                        tex.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                RasterDraw::Failed(msg) => {
+                    let galley = clipped.layout(
+                        format!("diagram error: {msg}"),
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::RED,
+                        image.x.max(1.0),
+                    );
+                    clipped.galley(image_rect.min, galley, egui::Color32::RED);
+                    if let Some(src) = sources.get(id) {
+                        let galley = clipped.layout(
+                            src.clone(),
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::from_gray(180),
+                            image.x.max(1.0),
+                        );
+                        clipped.galley(
+                            image_rect.min + egui::vec2(0.0, 20.0),
+                            galley,
+                            egui::Color32::from_gray(180),
+                        );
+                    }
+                }
+                RasterDraw::Pending => {
+                    clipped.rect_filled(image_rect, 0.0, egui::Color32::from_gray(40));
+                    clipped.text(
+                        image_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "rendering diagram…",
+                        egui::FontId::proportional(16.0),
+                        egui::Color32::from_gray(180),
+                    );
+                }
+            }
+            response.clicked()
+        })
+        .inner
 }
 
 #[cfg(test)]
