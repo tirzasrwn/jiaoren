@@ -373,9 +373,6 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Serializes `XDG_DATA_HOME` overrides between the public-API tests.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// `XDG_DATA_HOME` override, restored on drop.
     struct DataHome(Option<std::ffi::OsString>);
 
@@ -651,7 +648,9 @@ mod tests {
 
     #[test]
     fn public_state_round_trips_through_xdg_data_home() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("public-state");
         let _home = DataHome::set(&dir.0);
         let state = State {
@@ -665,7 +664,9 @@ mod tests {
 
     #[test]
     fn public_save_state_is_a_no_op_without_xdg_data_home() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _unset = DataHome::unset();
         let state = State {
             zoom: 1.0,
@@ -677,28 +678,36 @@ mod tests {
 
     #[test]
     fn open_is_none_without_a_test_data_home() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _unset = DataHome::unset();
         assert!(open().is_none());
     }
 
     #[test]
     fn open_refuses_a_data_home_outside_the_temp_dir() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = DataHome::set(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(open().is_none());
     }
 
     #[test]
     fn public_load_state_is_none_without_xdg_data_home() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _unset = DataHome::unset();
         assert_eq!(load_state(), None);
     }
 
     #[test]
     fn public_record_artifact_indexes_a_file() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("public-record");
         let _home = DataHome::set(&dir.0);
         let svg = dir.0.join("a.svg");
@@ -709,7 +718,9 @@ mod tests {
 
     #[test]
     fn public_forget_artifact_drops_the_row() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("public-forget");
         let _home = DataHome::set(&dir.0);
         let svg = dir.0.join("a.svg");
@@ -721,7 +732,9 @@ mod tests {
 
     #[test]
     fn public_clear_artifacts_drops_the_listed_kinds() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("public-clear");
         let _home = DataHome::set(&dir.0);
         let svg = dir.0.join("a.svg");
@@ -736,7 +749,9 @@ mod tests {
 
     #[test]
     fn public_rebuild_cache_index_mirrors_the_cache_root() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("public-rebuild");
         let _home = DataHome::set(&dir.0);
         let root = dir.0.join("cache");

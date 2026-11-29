@@ -1313,13 +1313,13 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
         /// Every test that mutates process env holds this, so they never race.
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-
         fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-            ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            crate::testenv::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
         }
 
         /// Restores an environment variable on drop, even when a test panics.

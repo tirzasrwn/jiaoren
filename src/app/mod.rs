@@ -3097,11 +3097,6 @@ mod tests {
     mod open_external {
         use super::super::open_external;
         use std::collections::BTreeSet;
-        use std::sync::Mutex;
-
-        /// Serialises the tests that mutate process env.
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-
         /// Restores an environment variable on drop, even when a test panics.
         struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
@@ -3144,7 +3139,9 @@ mod tests {
             if !std::path::Path::new("/proc/self/task").is_dir() {
                 return; // needs procfs to observe children
             }
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = crate::testenv::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let baseline = child_pids();
             let browser = EnvVar::set("BROWSER", "/bin/true");
             let opened = open_external("https://example.com");

@@ -431,11 +431,6 @@ mod tests {
         curl, curl_command, delete_note, parse_percent, reject_oversized, sha256_hex, verify_sha256,
     };
     use std::path::Path;
-    use std::sync::Mutex;
-
-    /// Serializes `JIAOREN_CURL` overrides between the streaming tests.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
     impl EnvVar {
@@ -561,7 +556,7 @@ mod tests {
 
     #[test]
     fn curl_aborts_a_stream_larger_than_the_cap() {
-        let _guard = ENV_LOCK
+        let _guard = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("over-cap");
@@ -576,7 +571,7 @@ mod tests {
 
     #[test]
     fn curl_streams_a_body_under_the_cap_to_disk() {
-        let _guard = ENV_LOCK
+        let _guard = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("under-cap");
@@ -627,7 +622,7 @@ mod tests {
 
     #[test]
     fn curl_reports_the_last_percentage_after_the_body_ends() {
-        let _guard = ENV_LOCK
+        let _guard = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_dir("late-progress");

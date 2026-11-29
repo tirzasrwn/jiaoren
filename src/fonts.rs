@@ -389,10 +389,6 @@ mod tests {
     mod fonts {
         use super::super::*;
 
-        /// Serializes `HOME`, `XDG_DATA_HOME` and `JIAOREN_FONT_DIR` overrides
-        /// between the tests that look for a font.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
         /// An environment variable override, restored on drop.
         struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
@@ -454,7 +450,7 @@ mod tests {
 
         #[test]
         fn system_finds_the_regular_face_under_home_fonts() {
-            let _guard = ENV_LOCK
+            let _guard = crate::testenv::ENV_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let home = fake_home("home", &[REGULAR]);
@@ -468,7 +464,7 @@ mod tests {
 
         #[test]
         fn version_line_reports_the_managed_cache() {
-            let _guard = ENV_LOCK
+            let _guard = crate::testenv::ENV_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let root = temp_dir("version-cache");
@@ -533,7 +529,7 @@ mod tests {
 
         #[test]
         fn bold_face_has_its_own_family_after_regular() {
-            let _guard = ENV_LOCK
+            let _guard = crate::testenv::ENV_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let home = fake_home("bold", &[REGULAR, BOLD]);
@@ -585,7 +581,7 @@ mod tests {
 
         #[test]
         fn install_face_moves_a_valid_face_into_place() {
-            let _guard = ENV_LOCK
+            let _guard = crate::testenv::ENV_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dir = temp_dir("face-ok");

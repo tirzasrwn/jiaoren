@@ -12,6 +12,16 @@ mod search;
 mod store;
 mod theme;
 
+/// Serialises the tests that mutate process environment variables.
+#[cfg(test)]
+pub(crate) mod testenv {
+    /// One lock for the whole test binary: `cargo test` runs every unit test in
+    /// one process, so per-module locks do not exclude each other (`HOME`,
+    /// `XDG_DATA_HOME` and `XDG_CACHE_HOME` are shared by fonts, store,
+    /// download and mermaid tests).
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
 use std::path::PathBuf;
 
 /// Parsed command-line options.
