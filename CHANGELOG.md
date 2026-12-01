@@ -2,6 +2,13 @@
 
 All notable changes to jiaoren. Versions follow [SemVer](https://semver.org/).
 
+## 0.8.0 — 2026-12-01
+
+### Added
+
+- The window title is `jiaoren - <open file>` for the window manager, and it
+  follows `]`/`[` navigation to another document.
+
 ## 0.7.6 — 2026-11-29
 
 ### Fixed
