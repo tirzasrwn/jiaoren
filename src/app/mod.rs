@@ -264,6 +264,15 @@ fn scaled_text_styles(
         .collect()
 }
 
+/// The window title for the open document, shown by the window manager.
+pub fn window_title(path: &Path) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    format!("jiaoren - {name}")
+}
+
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1276,7 +1285,9 @@ impl App {
             || next.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
+        let title = window_title(&next);
         self.path = next;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         self.scroll_y = 0.0;
         self.scroll_x = 0.0;
         // `]`/`[` returns to a document where it was left; a first visit starts
@@ -2510,6 +2521,24 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod window_title {
+        use super::super::window_title;
+        use std::path::Path;
+
+        #[test]
+        fn names_the_open_file() {
+            assert_eq!(
+                window_title(Path::new("/notes/todo.md")),
+                "jiaoren - todo.md"
+            );
+        }
+
+        #[test]
+        fn falls_back_to_the_path_without_a_file_name() {
+            assert_eq!(window_title(Path::new("/")), "jiaoren - /");
+        }
+    }
+
     mod search_batch {
         use super::super::{
             cursor_blink_remaining, cursor_visible, read_search_batch, sanitize_paste, tail_within,

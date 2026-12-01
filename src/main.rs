@@ -248,7 +248,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     eframe::run_native(
-        "jiaoren",
+        &app::window_title(&opts.path),
         eframe::NativeOptions::default(),
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
