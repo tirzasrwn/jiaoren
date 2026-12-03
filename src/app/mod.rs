@@ -1111,7 +1111,7 @@ impl App {
             prepared,
             theme,
             zoom: prefs.zoom,
-            fit_width: prefs.fit,
+            fit_width: false,
             error: None,
             download_error: None,
             cache: CommonMarkCache::default(),
@@ -1261,7 +1261,7 @@ impl App {
 
     /// The one place the database is written.
     fn persist_prefs(&self) {
-        crate::prefs::save(self.zoom, self.fit_width, self.theme, &self.positions);
+        crate::prefs::save(self.zoom, self.theme, &self.positions);
     }
 
     /// Open the next/previous Markdown file in this document's directory,
