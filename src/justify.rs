@@ -143,8 +143,9 @@ fn parse_inline_at(md: &str, depth: u32) -> Vec<Run> {
         if c == '`' {
             if let Some((start, end, used)) = code_span_at(rest) {
                 flush_text(&mut runs, &mut text);
+                let interior = code_span_interior(&rest[start..end]);
                 runs.push(Run {
-                    text: strip_code_span_edge_spaces(&rest[start..end]).to_string(),
+                    text: strip_code_span_edge_spaces(&interior).to_string(),
                     kind: RunKind::Code,
                 });
                 i += used;
@@ -572,6 +573,17 @@ pub(crate) fn link_inner(s: &str) -> Option<(&str, usize)> {
         }
     }
     None
+}
+
+/// CommonMark converts line endings inside a code span to spaces before the
+/// edge-space rule runs. Keeping them would make one span a multi-row galley,
+/// which the paragraph painter draws inside a single row.
+fn code_span_interior(s: &str) -> String {
+    if s.contains('\n') || s.contains('\r') {
+        s.replace("\r\n", " ").replace(['\n', '\r'], " ")
+    } else {
+        s.to_string()
+    }
 }
 
 /// CommonMark strips one space from each end of a code span's interior when both
@@ -2178,6 +2190,17 @@ mod tests {
             assert_eq!(joined("`a `"), "a ");
             assert_eq!(joined("` a`"), " a");
             assert_eq!(joined("`  `"), "  ");
+        }
+
+        #[test]
+        fn code_span_line_endings_become_spaces() {
+            // CommonMark: line endings inside a code span are spaces. A newline
+            // left in the run makes its galley multi-row and the paragraph
+            // painter overlaps the following blocks.
+            assert_eq!(joined("`a\nb`"), "a b");
+            assert_eq!(joined("`a\r\nb`"), "a b");
+            assert_eq!(joined("`a\rb`"), "a b");
+            assert_eq!(joined("` a\nb `"), "a b");
         }
 
         #[test]
