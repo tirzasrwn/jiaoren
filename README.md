@@ -90,7 +90,7 @@ Mermaid diagram labels still need `FiraCode Nerd Font` installed system-wide.
 | `G` (shift+g) | jump to the end |
 | `+` / `=` | zoom in |
 | `-` | zoom out |
-| `a` | reset zoom to 100% and pan back to the left |
+| `a` | fit the reading column to the window width and pan back to the left |
 | `0` | reset zoom to 100%; horizontal position is kept, the scroll clamp settles it |
 | `h` / `l`, `shift+←` / `shift+→` | pan left / right (for zoomed-in content) |
 | `t` | toggle light/dark theme |

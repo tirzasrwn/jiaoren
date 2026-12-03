@@ -35,7 +35,7 @@ pub enum Action {
     ZoomIn,
     /// Decrease the zoom factor.
     ZoomOut,
-    /// Reset the zoom and horizontal scroll.
+    /// Fit the reading column to the window width and pan back to the left.
     Fit,
     /// Reset the zoom factor only.
     ResetZoom,

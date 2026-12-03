@@ -23,6 +23,13 @@ pub(crate) fn content_column(available: f32, zoom: f32) -> f32 {
     }
 }
 
+/// Zoom that makes the reading column fill the window: the inverse of
+/// [`content_column`]'s 64 px of margins and 900 px cap, clamped to the range
+/// the prefs store. Used by `a` (fit).
+pub(crate) fn fit_zoom(available: f32) -> f32 {
+    ((available - 64.0) / 900.0).clamp(0.5, 3.0)
+}
+
 /// Base size of a diagram in the popup at popup zoom 1.0, fitted to the popup
 /// viewport. The inline size (`intrinsic × doc_zoom`, capped to the column) is
 /// a starting point, never an upscale: the width is also capped to `view.x`,
@@ -582,6 +589,17 @@ mod tests {
             // The intentional discontinuity: fit-to-window at 1x, magnified at
             // the first step above it.
             assert_eq!(content_column(600.0, 1.1), 990.0);
+        }
+
+        #[test]
+        fn fit_zoom_fills_the_window_then_content_column_matches_it() {
+            for available in [600.0, 964.0, 1200.0, 1800.0] {
+                let z = fit_zoom(available);
+                assert!((content_column(available, z) - (available - 64.0)).abs() < 0.01);
+            }
+            // Clamped to the stored zoom range.
+            assert_eq!(fit_zoom(3000.0), 3.0);
+            assert_eq!(fit_zoom(40.0), 0.5);
         }
 
         #[test]

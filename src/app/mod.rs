@@ -923,6 +923,9 @@ pub(crate) struct App {
     pub theme: Theme,
     /// Text and diagram zoom factor.
     pub zoom: f32,
+    /// `a` was pressed: keep the reading column fitted to the window width as it
+    /// resizes. Cleared by any manual zoom.
+    fit_width: bool,
     error: Option<String>,
     /// Why the first-run Chromium or mermaid.js download failed, when it did.
     download_error: Option<DownloadError>,
@@ -1108,6 +1111,7 @@ impl App {
             prepared,
             theme,
             zoom: prefs.zoom,
+            fit_width: false,
             error: None,
             download_error: None,
             cache: CommonMarkCache::default(),
@@ -1986,19 +1990,23 @@ impl App {
                 }
                 Action::Bottom => self.scroll_bottom = true,
                 Action::ZoomIn => {
+                    self.fit_width = false;
                     self.zoom = (self.zoom * 1.1).min(3.0);
                     self.save_prefs(ui.ctx());
                 }
                 Action::ZoomOut => {
+                    self.fit_width = false;
                     self.zoom = (self.zoom / 1.1).max(0.5);
                     self.save_prefs(ui.ctx());
                 }
                 Action::Fit => {
-                    self.zoom = 1.0;
+                    self.fit_width = true;
+                    self.zoom = crate::app::geometry::fit_zoom(ui.available_width());
                     self.scroll_x = self.pad.map_or(0.0, |p| p.x);
                     self.save_prefs(ui.ctx());
                 }
                 Action::ResetZoom => {
+                    self.fit_width = false;
                     self.zoom = 1.0;
                     self.save_prefs(ui.ctx());
                 }
@@ -2096,6 +2104,11 @@ impl App {
             // scaled map is rebuilt only when the zoom or the display density
             // changes, then swapped in and back out, so a steady view does no
             // per-frame clone or rebuild.
+            // Fit mode tracks the window width on every resize; a manual zoom
+            // clears it in `apply_actions`.
+            if self.fit_width {
+                self.zoom = crate::app::geometry::fit_zoom(ui.available_width());
+            }
             let z = self.zoom;
             let key = (
                 z.to_bits(),
