@@ -42,6 +42,9 @@ pub enum StoreError {
 pub struct State {
     /// Zoom factor, already clamped by [`crate::prefs`].
     pub zoom: f32,
+    /// Whether `a` fits the reading column to the window width and tracks
+    /// resizes.
+    pub fit: bool,
     /// `light` or `dark`; `None` when nothing was saved.
     pub theme: Option<String>,
     /// Reading positions per document, most recent first.
@@ -217,8 +220,17 @@ fn load_state_at(conn: &Connection) -> rusqlite::Result<Option<State>> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Fit mode lives in `meta` so an existing database needs no column
+    // migration; absent means off.
+    let fit = conn
+        .query_row("SELECT value FROM meta WHERE key = 'fit'", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .is_some_and(|value| value == "1");
     Ok(Some(State {
         zoom: zoom as f32,
+        fit,
         theme: (!theme.is_empty()).then_some(theme),
         positions,
     }))
@@ -230,6 +242,11 @@ fn save_state_at(conn: &Connection, state: &State) -> rusqlite::Result<()> {
         "INSERT INTO prefs (id, zoom, theme) VALUES (1, ?1, ?2)
          ON CONFLICT(id) DO UPDATE SET zoom = excluded.zoom, theme = excluded.theme",
         params![state.zoom as f64, state.theme.as_deref().unwrap_or("")],
+    )?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('fit', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![if state.fit { "1" } else { "0" }],
     )?;
     let now = now_secs();
     {
@@ -524,6 +541,7 @@ mod tests {
         .unwrap();
         let state = State {
             zoom: 1.0,
+            fit: false,
             theme: Some("light".into()),
             positions: vec![(PathBuf::from("/docs/a.md"), 5.0)],
         };
@@ -540,6 +558,7 @@ mod tests {
         let (_dir, conn) = temp_db();
         let state = State {
             zoom: 1.25,
+            fit: true,
             theme: Some("dark".into()),
             positions: vec![
                 (PathBuf::from("/a.md"), 10.0),
@@ -555,6 +574,7 @@ mod tests {
         let (_dir, conn) = temp_db();
         let state = State {
             zoom: 0.8,
+            fit: false,
             theme: None,
             positions: Vec::new(),
         };
@@ -570,6 +590,7 @@ mod tests {
             .collect();
         let state = State {
             zoom: 1.0,
+            fit: false,
             theme: Some("light".into()),
             positions,
         };
@@ -734,6 +755,7 @@ mod tests {
         let _home = DataHome::set(&dir.0);
         let state = State {
             zoom: 1.5,
+            fit: false,
             theme: Some("dark".into()),
             positions: vec![(PathBuf::from("/a.md"), 3.0)],
         };
@@ -749,6 +771,7 @@ mod tests {
         let _unset = DataHome::unset();
         let state = State {
             zoom: 1.0,
+            fit: false,
             theme: None,
             positions: Vec::new(),
         };
@@ -867,6 +890,7 @@ mod tests {
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff.md"));
         let state = State {
             zoom: 1.0,
+            fit: false,
             theme: None,
             positions: vec![(path.clone(), 5.0)],
         };
@@ -922,6 +946,7 @@ mod tests {
             &first,
             &State {
                 zoom: 1.0,
+                fit: false,
                 theme: None,
                 positions: vec![(PathBuf::from("/docs/a.md"), 10.0)],
             },
@@ -931,6 +956,7 @@ mod tests {
             &second,
             &State {
                 zoom: 1.0,
+                fit: false,
                 theme: None,
                 positions: vec![(PathBuf::from("/docs/b.md"), 20.0)],
             },

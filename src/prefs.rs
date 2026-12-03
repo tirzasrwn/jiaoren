@@ -66,6 +66,9 @@ impl SaveDebounce {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prefs {
     pub zoom: f32,
+    /// `a` fit the reading column to the window width and keeps tracking
+    /// resizes.
+    pub fit: bool,
     /// `None` when the file has no usable theme line.
     pub theme: Option<Theme>,
     /// Reading positions per document, most recent first. Bounded by the app,
@@ -77,6 +80,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             zoom: 1.0,
+            fit: false,
             theme: None,
             positions: Vec::new(),
         }
@@ -97,6 +101,7 @@ impl From<State> for Prefs {
     fn from(state: State) -> Self {
         Self {
             zoom: clamp_zoom(state.zoom),
+            fit: state.fit,
             theme: state.theme.as_deref().and_then(theme_from_token),
             // A corrupt or hostile row must not reach the UI as an infinite or
             // negative offset; the legacy file parser already rejects those
@@ -114,6 +119,7 @@ impl From<&Prefs> for State {
     fn from(prefs: &Prefs) -> Self {
         Self {
             zoom: clamp_zoom(prefs.zoom),
+            fit: prefs.fit,
             theme: prefs.theme.map(|theme| theme.as_str().to_owned()),
             positions: prefs.positions.clone(),
         }
@@ -186,13 +192,14 @@ pub fn load() -> Prefs {
     prefs
 }
 
-/// Persist `zoom`, `theme` and every remembered document position.
+/// Persist `zoom`, the fit mode, `theme` and every remembered document position.
 /// Best effort: an unwritable database must never break the viewer.
-pub fn save(zoom: f32, theme: Theme, positions: &[(PathBuf, f32)]) {
+pub fn save(zoom: f32, fit: bool, theme: Theme, positions: &[(PathBuf, f32)]) {
     // Build the owned state directly: going through `Prefs` would copy the
     // position list twice for no benefit.
     store::save_state(&State {
         zoom: clamp_zoom(zoom),
+        fit,
         theme: Some(theme.as_str().to_owned()),
         positions: positions.to_vec(),
     });
@@ -286,6 +293,7 @@ mod tests {
         for theme in [None, Some(Theme::Light), Some(Theme::Dark)] {
             let prefs = Prefs {
                 zoom: 1.25,
+                fit: true,
                 theme,
                 positions: vec![
                     (PathBuf::from("/a.md"), 10.0),
@@ -303,6 +311,7 @@ mod tests {
     fn state_conversion_clamps_an_out_of_range_zoom() {
         let prefs = Prefs::from(State {
             zoom: MAX_ZOOM * 10.0,
+            fit: false,
             theme: None,
             positions: Vec::new(),
         });
@@ -313,6 +322,7 @@ mod tests {
     fn state_conversion_drops_an_unknown_theme() {
         let prefs = Prefs::from(State {
             zoom: 1.0,
+            fit: false,
             theme: Some("sepia".into()),
             positions: Vec::new(),
         });
@@ -323,6 +333,7 @@ mod tests {
     fn state_conversion_replaces_a_non_finite_zoom_with_one() {
         let prefs = Prefs::from(State {
             zoom: f32::NAN,
+            fit: false,
             theme: None,
             positions: Vec::new(),
         });
