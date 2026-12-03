@@ -60,7 +60,7 @@ pgdn / pgup      page down / up (same as space / b, repeats)
 gg / G           jump to the top / bottom
 h / l            pan left / right (shift+←/→ too)
 + / = / -        zoom in / out
-a                fit the reading column to the window width (pans back left)
+a                fit the reading column now (resizing does this too)
 0                reset zoom to 100%
 t                toggle light/dark theme
 r                reload from disk
