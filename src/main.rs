@@ -68,7 +68,7 @@ r                reload from disk
 } / {            next / previous block start
 ctrl+o / ctrl+i  jump back / forward
 o                open the link under the pointer in the browser
-ctrl+g           show the file path
+ctrl+g           show the file path, copied to the clipboard
 drag             select text (releasing copies; on empty space it pans)
 y                copy the selection, yy copies the whole file
 /                search from here, Enter confirms (up/down history)

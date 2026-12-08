@@ -2049,12 +2049,13 @@ impl App {
                         |n| n.to_string_lossy().into_owned(),
                     );
                     let path = self.path.display().to_string();
+                    ui.ctx().copy_text(path.clone());
                     let text = if name == path {
                         path
                     } else {
                         format!("{name} — {path}")
                     };
-                    self.set_status_for(text, PATH_STATUS_DURATION);
+                    self.set_status_for(format!("{text} — copied"), PATH_STATUS_DURATION);
                 }
                 Action::ToggleKeysHelp => {
                     self.keys_help = !self.keys_help;

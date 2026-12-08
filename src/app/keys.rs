@@ -53,7 +53,8 @@ pub enum Action {
     JumpBack,
     /// Restore the next jump position (`Ctrl+I`).
     JumpForward,
-    /// Show the open document's path in the status line (`Ctrl+G`).
+    /// Show the open document's path in the status line, also copying the
+    /// full path to the clipboard (`Ctrl+G`).
     ShowPath,
     /// Toggle the keyboard-shortcut overlay (`?`).
     ToggleKeysHelp,
